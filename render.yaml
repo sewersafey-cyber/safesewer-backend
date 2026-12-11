@@ -1,11 +1,27 @@
+# Render Blueprint: New > Blueprint > pick this repo.
 services:
   - type: web
     name: safesewer-backend
     runtime: python
+    plan: free
+    region: singapore   # closest Render region to India
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DATABASE_URL        # Supabase session pooler URL, entered in the Render dashboard
+        sync: false
+      - key: APP_SECRET
+        generateValue: true
       - key: SIM_ENABLED
         value: "true"
-      - key: DATABASE_URL
-        sync: false
+      - key: SIM_INTERVAL_S
+        value: "30"
+      - key: SEED_HISTORY_DAYS
+        value: "14"
+      - key: SCORES_EVERY_S
+        value: "300"
+      - key: SMS_PROVIDER
+        value: console
