@@ -60,6 +60,10 @@ def test_flow():
         assert a["message_key"].startswith("alert.") and "Do not enter" in a["safety"]
         acked = c.post(f"/api/v1/alerts/{a['id']}/ack", json={"by": "W-001"}).json()
         assert acked["status"] == "acknowledged"
+        # acknowledging never clears the manhole status; only the condition clearing does
+        assert c.get("/api/v1/manholes/MH-PN-001").json()["status"] == "danger"
+        assert [x["id"] for x in c.get("/api/v1/alerts?status=acknowledged").json()] == [a["id"]]
+        assert a["id"] in [x["id"] for x in c.get("/api/v1/alerts?status=open").json()]
 
         wl = c.get("/api/v1/manholes/MH-PN-001/water-level",
                    params={"from": T0.isoformat(), "to": (T0 + timedelta(hours=1)).isoformat()}).json()
