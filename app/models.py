@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Index, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -37,6 +37,7 @@ class Device(Base):
 
 class Reading(Base):
     __tablename__ = "sensor_readings"
+    __table_args__ = (Index("ix_readings_manhole_ts", "manhole_id", "ts"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     device_id: Mapped[str] = mapped_column(ForeignKey("devices.id"), index=True)
     manhole_id: Mapped[str] = mapped_column(ForeignKey("manholes.id"), index=True)

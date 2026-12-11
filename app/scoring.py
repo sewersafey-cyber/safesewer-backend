@@ -4,11 +4,12 @@ POST /manholes/{id}/scores, so an external run of the module works the same way.
 import logging
 from datetime import timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from safesewer_analytics.scores import compute_scores
 
+from .config import settings
 from .models import AuditLog, Manhole, Reading, Score, utcnow
 
 log = logging.getLogger("safesewer.scoring")
@@ -33,5 +34,9 @@ def score_all(db: Session) -> None:
             db.add(Score(manhole_id=mh.id, payload=payload))
         except Exception:
             log.exception("scoring failed for %s", mh.id)
+    db.flush()
+    for mh in db.scalars(select(Manhole)).all():
+        keep = select(Score.id).where(Score.manhole_id == mh.id).order_by(Score.id.desc()).limit(settings.scores_keep)
+        db.execute(delete(Score).where(Score.manhole_id == mh.id, Score.id.not_in(keep)))
     db.add(AuditLog(actor="drp_shi_module", action="scores_computed", target="all", detail={}))
     db.commit()

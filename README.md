@@ -21,7 +21,15 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 Open http://localhost:8000/docs for the interactive API page.
 
-SQLite is used by default. For Supabase, set `DATABASE_URL` to its Postgres connection string.
+### Use Supabase (PostgreSQL)
+1. Create a free project at supabase.com. Pick the Mumbai (ap-south-1) region and save the database password.
+2. Click **Connect**, then copy the **Session pooler** connection string. It works on normal IPv4 WiFi.
+3. In `.env`, set `DATABASE_URL=` to that string, put your password in it, and add `?sslmode=require` at the end.
+4. Start the backend. On first start it creates the tables and fills in 14 days of simulated history, which takes up to about a minute over the internet.
+
+Never commit `.env`. Each teammate keeps their own copy. That starting history takes about 40 MB, and each later day adds about 3 MB at 30-second readings, which is well under the free 500 MB.
+
+To reset the demo data, run `drop schema public cascade; create schema public;` in Supabase's SQL editor, then restart.
 
 ## Simulated history and DRP/SHI
 On an empty database, the backend fills in `SEED_HISTORY_DAYS` (default 14) days of **simulated** history, using the DRP/SHI team's generator.

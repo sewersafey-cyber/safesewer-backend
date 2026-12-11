@@ -2,7 +2,7 @@ import os
 import tempfile
 from datetime import datetime, timedelta, timezone
 
-os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db")
+os.environ.setdefault("DATABASE_URL", "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db"))
 os.environ["SIM_ENABLED"] = "false"
 os.environ["STAGNANT_WINDOW_MIN"] = "2"
 

@@ -12,7 +12,8 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite:///./safesewer.db"
     sim_enabled: bool = True
-    sim_interval_s: float = 5.0
+    # 30 s matches the real ESP32 send rate and keeps the free Supabase database small
+    sim_interval_s: float = 30.0
     device_keys: str = "SS-PN-001:dev-key-001,SS-PN-002:dev-key-002"
     sms_provider: str = "console"
     fast2sms_api_key: str = ""
@@ -23,7 +24,9 @@ class Settings(BaseSettings):
     # Days of SIMULATED history to backfill on an empty database (0 = off)
     seed_history_days: int = 14
     # Run the DRP/SHI module inside the backend every N seconds (0 = off)
-    scores_every_s: int = 60
+    scores_every_s: int = 300
+    # Keep only this many score rows per manhole (score bodies are large)
+    scores_keep: int = 50
 
     def device_key_map(self) -> dict[str, str]:
         out = {}
