@@ -569,6 +569,19 @@ def limits():
             "note": "Fixed by the team. Raw ADC trends, not ppm. Never learned automatically."}
 
 
+class SmsTestIn(BaseModel):
+    to: str | None = None
+
+
+@api.post("/sms/test")
+def sms_test(body: SmsTestIn = Body(default_factory=SmsTestIn), db: Session = Depends(get_db)):
+    """Send one test SMS (default: supervisor phone). Check the result at GET /deliveries."""
+    d = send_sms(db, body.to or settings.supervisor_phone, "SafeSewer test message. No action needed.")
+    audit(db, "dashboard", "sms_test", d.to)
+    db.commit()
+    return {"ok": True, "delivery_id": d.id, "status": d.status, "provider": settings.sms_provider}
+
+
 @api.get("/deliveries")
 def deliveries(limit: int = 100, db: Session = Depends(get_db)):
     return [{"ts": iso(d.created_at), "channel": d.channel, "to": d.to, "body": d.body, "status": d.status,

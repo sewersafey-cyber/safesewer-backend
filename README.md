@@ -68,10 +68,14 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | low_battery | Below 3.5 V (info) |
 
 ## SMS
-Manhole `status` is `no_alert`, `warning`, `danger` or `offline`. It is never "safe".
+The team decided on 11 Dec to send SMS from the server through an SMS service. The code supports Fast2SMS's "Quick SMS" route, which needs no DLT template.
+1. Make a Fast2SMS account, add a small amount of credit, and copy the API key from the Dev API page.
+2. In `.env`, set `SMS_PROVIDER=fast2sms`, `FAST2SMS_API_KEY=...` and `SUPERVISOR_PHONE=+91XXXXXXXXXX`.
+3. Restart, then send a test with `curl -X POST localhost:8000/api/v1/sms/test` and check the result at `GET /api/v1/deliveries`.
 
-`SMS_PROVIDER=console` only logs each message and records it in `/deliveries`, so nothing is sent.
-`fast2sms` is wired up as one option. Pick the final provider before the demo.
+Each SMS is sent in the background, so a slow SMS never delays sensor data. Each attempt is recorded as queued, then sent or failed.
+Who gets an SMS: the supervisor for every warning or danger alert, and every worker as well for danger alerts. Alerts are de-duplicated, so a condition that stays on doesn't send repeated SMS.
+With `SMS_PROVIDER=console`, nothing is sent and messages are only logged.
 
 ## Tests
 ```bash
