@@ -81,15 +81,57 @@ def _level(t: datetime, node: dict, storms: list[dict], end: datetime, mh: str, 
     return level
 
 
+CM_PER_MM = 5.0        # water rise per mm/h of rain (made-up runoff factor, tune later)
+MIN_RAIN_MM = 1.0      # ignore drizzle below 1 mm/h
+
+
+def load_rain(path: str) -> list[tuple[datetime, float]]:
+    """Hourly rain file written from Open-Meteo (see data/README.md)."""
+    import json
+    from .series import parse_ts
+    with open(path) as f:
+        d = json.load(f)
+    return [(parse_ts(h["ts"]), h["precip_mm"] or 0.0) for h in d["hourly"]]
+
+
+def _rain_storms(rain: list, start: datetime, end: datetime, days: int) -> tuple[list[dict], datetime]:
+    """Replay a REAL 14-day rain pattern so it ends 'now'. Picks the stretch with the
+    most separate showers in its last 3 days and a dry last 8 hours."""
+    hours = days * 24
+    best, best_i = -1, 0
+    for i in range(0, len(rain) - hours):
+        last3 = [p >= MIN_RAIN_MM for _, p in rain[i + hours - 72:i + hours]]
+        if any(last3[-8:]):
+            continue                       # want the last few hours dry, so drains can be judged
+        episodes = sum(1 for k in range(1, len(last3)) if last3[k] and not last3[k - 1])
+        if episodes > best:
+            best, best_i = episodes, i
+    chunk = rain[best_i:best_i + hours]
+    shift = end - (chunk[-1][0] + timedelta(hours=1))
+    storms = [{"t": t + shift, "peak": min(60.0, CM_PER_MM * p), "rise_min": 60, "rain_mm": p}
+              for t, p in chunk if p >= MIN_RAIN_MM]
+    return storms, chunk[0][0], shift
+
+
 def generate(scenario: str = "normal", end: datetime | None = None, days: int = C.PROFILE_DAYS,
-             interval_s: int = C.EXPECTED_INTERVAL_S, seed: int = 7) -> dict:
-    """Returns {"scenario", "end", "storms", "readings": {manhole_id: [reading dict, ...]}}."""
+             interval_s: int = C.EXPECTED_INTERVAL_S, seed: int = 7, rain_file: str | None = None) -> dict:
+    """Returns {"scenario", "end", "storms", "readings": {manhole_id: [reading dict, ...]}}.
+
+    rain_file: replay real hourly rainfall (e.g. data/pune_rain_2025_jun_sep.json)
+    instead of made-up storms. Water levels are still SIMULATED from that rain.
+    """
     if scenario not in SCENARIOS:
         raise ValueError(f"scenario must be one of {SCENARIOS}")
     end = (end or datetime.now(timezone.utc)).replace(microsecond=0)
     start = end - timedelta(days=days)
     rng = random.Random(seed)
-    storms = _storms(rng, start, end, scenario)
+    rain_from, shift = None, None
+    if rain_file:
+        storms, rain_from, shift = _rain_storms(load_rain(rain_file), start, end, days)
+        if scenario == "rain_surge":
+            storms.append({"t": end - timedelta(minutes=50), "peak": 85, "rise_min": 40})
+    else:
+        storms = _storms(rng, start, end, scenario)
     out = {}
     for mh, node in NODES.items():
         nrng = random.Random(f"{seed}-{mh}")
@@ -123,6 +165,7 @@ def generate(scenario: str = "normal", end: datetime | None = None, days: int = 
                     "ts": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "simulated": True,
                     "scenario": scenario,
+                    "rain": "real_replayed" if rain_file else "made_up",
                     "gas_raw": {   # raw ADC counts, NOT ppm; not used by DRP/SHI
                         "mq136": int(700 + stagnant * 0.8 + nrng.gauss(0, 12)),
                         "mq7": int(500 + nrng.gauss(0, 10)),
@@ -138,7 +181,8 @@ def generate(scenario: str = "normal", end: datetime | None = None, days: int = 
                 })
             t += timedelta(seconds=interval_s)
         out[mh] = rows
-    return {"scenario": scenario, "end": end, "storms": storms, "readings": out}
+    return {"scenario": scenario, "end": end, "storms": storms, "readings": out, "rain_shift": shift,
+            "rain_source": None if not rain_file else {"file": rain_file, "real_rain_starting": rain_from.isoformat()}}
 
 
 def to_points(rows: list[dict]) -> list:

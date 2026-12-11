@@ -29,6 +29,8 @@ RECOVERY_TOLERANCE_CM = 5.0   # "recovered" = back within normal + 5 cm (from th
 RECOVERY_PERSIST_MIN = 10     # must stay in that band this long, so one dip doesn't count
 MIN_EVENT_GAP_MIN = 30        # merge peaks closer than this into one event
 
+RAIN_MIN_MM = 1.0             # rain hours below this are ignored when timing drains
+
 # ---------------- DRP score ----------------
 MIN_HISTORY_EVENTS = 3        # need this many past recoveries before we score
 SIMILAR_RISE_FRACTION = 0.4   # compare with past events whose rise is within +/-40 %

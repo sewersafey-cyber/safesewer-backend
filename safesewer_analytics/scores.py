@@ -19,10 +19,12 @@ def manhole_settings(manhole_id: str) -> dict:
 
 
 def compute_scores(manhole_id: str, points: list[Point], now: datetime,
-                   simulated: bool, previous_shi: Optional[float] = None) -> dict:
+                   simulated: bool, previous_shi: Optional[float] = None,
+                   rain: Optional[list] = None) -> dict:
+    """rain: optional hourly [(datetime_utc, mm)] for the area (e.g. from Open-Meteo)."""
     cfg = manhole_settings(manhole_id)
     pts = window(clean(points), now - timedelta(days=C.PROFILE_DAYS), now)
-    drp = run_drp(pts)
+    drp = run_drp(pts, rain)
     shi = compute_shi(pts, drp["events"], drp["baseline_level_cm"], now, cfg["overflow_cm"])
 
     events = drp.pop("events")
@@ -35,6 +37,7 @@ def compute_scores(manhole_id: str, points: list[Point], now: datetime,
         "computed_at": iso(now),
         "method_version": C.METHOD_VERSION,
         "simulated": simulated,
+        "rain_aware": bool(rain),
         "window": {"from": iso(now - timedelta(days=C.PROFILE_DAYS)), "to": iso(now)},
         "drp": drp,
         "shi": shi,

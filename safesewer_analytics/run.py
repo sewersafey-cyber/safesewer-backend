@@ -21,7 +21,7 @@ from pathlib import Path
 from . import config as C
 from .scores import compute_scores
 from .series import iso, parse_ts
-from .simulate import SCENARIOS, generate, to_points
+from .simulate import SCENARIOS, generate, load_rain, to_points
 
 
 def summary_line(s: dict) -> str:
@@ -41,11 +41,18 @@ def summary_line(s: dict) -> str:
 
 def cmd_demo(a) -> None:
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    sim = generate(a.scenario, seed=a.seed)
+    sim = generate(a.scenario, seed=a.seed, rain_file=a.rain)
     now = sim["end"]
-    print(f"SIMULATED data, scenario '{a.scenario}', {C.PROFILE_DAYS} days, ending {iso(now)}\n")
+    print(f"SIMULATED data, scenario '{a.scenario}', {C.PROFILE_DAYS} days, ending {iso(now)}")
+    if sim["rain_source"]:
+        print(f"Rain: REAL hourly rainfall replayed from {sim['rain_source']['real_rain_starting'][:10]} ({a.rain}); water levels simulated from it")
+    print()
     for mh, rows in sim["readings"].items():
-        s = compute_scores(mh, to_points(rows), now, simulated=True)
+        rain = None
+        if a.rain and not a.ignore_rain:
+            sh = sim["rain_shift"]
+            rain = [(t + sh, p) for t, p in load_rain(a.rain)]
+        s = compute_scores(mh, to_points(rows), now, simulated=True, rain=rain)
         (out / f"scores_{a.scenario}_{mh}.json").write_text(json.dumps(s, indent=2))
         if a.csv:
             with open(out / f"readings_{a.scenario}_{mh}.csv", "w", newline="") as f:
@@ -111,6 +118,8 @@ def main() -> None:
     d.add_argument("--seed", type=int, default=7)
     d.add_argument("--out", default="output")
     d.add_argument("--csv", action="store_true", help="also write the simulated readings as CSV")
+    d.add_argument("--ignore-rain", action="store_true", help="replay rain but do NOT give it to DRP (to show why it matters)")
+    d.add_argument("--rain", default=None, help="replay real hourly rain, e.g. data/pune_rain_2025_jun_sep.json")
     l = sub.add_parser("live", help="fetch from backend, compute, optionally post")
     l.add_argument("--api", required=True)
     l.add_argument("--post", action="store_true")
