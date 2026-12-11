@@ -25,7 +25,7 @@ Open http://localhost:8000/docs for the interactive API page.
 1. Create a free project at supabase.com. Pick the Mumbai (ap-south-1) region and save the database password.
 2. Click **Connect**, then copy the **Session pooler** connection string. It works on normal IPv4 WiFi.
 3. In `.env`, set `DATABASE_URL=` to that string, put your password in it, and add `?sslmode=require` at the end.
-4. Start the backend. On first start it creates the tables and fills in 14 days of simulated history, which takes up to about a minute over the internet.
+4. Start the backend. On first start it creates the tables. The API is ready straight away, and 14 days of simulated history load in the background using fast COPY. Watch for the "Backfilled ..." log line.
 
 Never commit `.env`. Each teammate keeps their own copy. That starting history takes about 40 MB, and each later day adds about 3 MB at 30-second readings, which is well under the free 500 MB.
 

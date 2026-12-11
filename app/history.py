@@ -5,9 +5,10 @@ MH-PN-003 and MH-PN-004 reuse those series shifted 10 min earlier/later (also si
 History goes straight into the readings table: no alert rules run on it.
 """
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, insert, select
+from sqlalchemy import insert, select
 from sqlalchemy.orm import Session
 
 from safesewer_analytics.simulate import generate
@@ -27,9 +28,22 @@ def _row(r: dict, mh_id: str, dev_id: str, shift: timedelta) -> dict:
                 battery_v=r["battery_v"], rssi_dbm=r["rssi_dbm"])
 
 
+COLS = ["device_id", "manhole_id", "seq", "ts", "ts_from_server", "simulated", "mq136", "mq7", "mq4", "gas_warm",
+        "water_distance_cm", "water_level_cm", "temp_c", "rh_pct", "lat", "lon", "battery_v", "rssi_dbm"]
+
+
+def _copy_pg(db: Session, rows: list[dict]) -> None:
+    cur = db.connection().connection.driver_connection.cursor()
+    with cur.copy(f"COPY sensor_readings ({', '.join(COLS)}) FROM STDIN") as cp:
+        for r in rows:
+            cp.write_row([r[c] for c in COLS])
+
+
 def backfill(db: Session, days: int, scenario: str = "normal") -> int:
-    if days <= 0 or (db.scalar(select(func.count()).select_from(Reading)) or 0) > 0:
-        return 0
+    if days <= 0 or db.scalar(select(Reading.id).where(Reading.seq == 0).limit(1)) is not None:
+        return 0  # off, or history already loaded (history rows have seq 0)
+    t0 = time.monotonic()
+    log.warning("Loading %d days of SIMULATED history in the background...", days)
     end = datetime.now(timezone.utc) - timedelta(seconds=30)
     data = generate(scenario, end=end, days=days)["readings"]
     plan = [("MH-PN-001", "MH-PN-001", timedelta(0)), ("MH-PN-002", "MH-PN-002", timedelta(0)),
@@ -40,9 +54,13 @@ def backfill(db: Session, days: int, scenario: str = "normal") -> int:
             continue
         rows = [_row(r, mh_id, mh_id.replace("MH", "SS"), shift) for r in data[src]]
         rows = [r for r in rows if r["ts"] <= end.replace(tzinfo=None)]
-        for i in range(0, len(rows), 5000):
-            db.execute(insert(Reading), rows[i:i + 5000])
+        if db.bind.dialect.name == "postgresql":
+            _copy_pg(db, rows)  # COPY: one stream instead of thousands of INSERTs (fast over the internet)
+        else:
+            for i in range(0, len(rows), 5000):
+                db.execute(insert(Reading), rows[i:i + 5000])
         total += len(rows)
     db.commit()
-    log.warning("Backfilled %d SIMULATED history readings (%d days, scenario=%s)", total, days, scenario)
+    log.warning("Backfilled %d SIMULATED history readings (%d days, scenario=%s) in %.1f s",
+                total, days, scenario, time.monotonic() - t0)
     return total

@@ -27,6 +27,22 @@ from .simulator import sim
 logging.basicConfig(level=logging.INFO)
 
 
+def _backfill_blocking():
+    from .history import backfill
+    with SessionLocal() as db:
+        backfill(db, settings.seed_history_days)
+
+
+async def history_then_scores():
+    if settings.sim_enabled and settings.seed_history_days > 0:
+        try:
+            await asyncio.to_thread(_backfill_blocking)
+        except Exception:
+            logging.getLogger("safesewer.history").exception("history backfill failed")
+    if settings.scores_every_s > 0:
+        await scores_loop()
+
+
 async def scores_loop():
     from .scoring import score_all
     while True:
@@ -63,12 +79,9 @@ async def lifespan(app: FastAPI):
     _add_missing_columns()
     with SessionLocal() as db:
         seed(db)
-        if settings.sim_enabled and settings.seed_history_days > 0:
-            from .history import backfill
-            backfill(db, settings.seed_history_days)
     tasks = [asyncio.create_task(offline_watch())]
-    if settings.scores_every_s > 0:
-        tasks.append(asyncio.create_task(scores_loop()))
+    # History loads in the background so the API is usable at once; scores start after it.
+    tasks.append(asyncio.create_task(history_then_scores()))
     if settings.sim_enabled:
         tasks.append(asyncio.create_task(sim.run(settings.sim_interval_s)))
     yield
