@@ -67,15 +67,28 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | device_offline | No reading for 120 s |
 | low_battery | Below 3.5 V (info) |
 
-## SMS
-The team decided on 11 Dec to send SMS from the server through an SMS service. The code supports Fast2SMS's "Quick SMS" route, which needs no DLT template.
-1. Make a Fast2SMS account, add a small amount of credit, and copy the API key from the Dev API page.
-2. In `.env`, set `SMS_PROVIDER=fast2sms`, `FAST2SMS_API_KEY=...` and `SUPERVISOR_PHONE=+91XXXXXXXXXX`.
-3. Restart, then send a test with `curl -X POST localhost:8000/api/v1/sms/test` and check the result at `GET /api/v1/deliveries`.
+## SMS (free: an Android phone as the SMS sender)
+The team decided on 11 Dec to send SMS from the server, and to keep it free. The backend sends each SMS through the open-source **SMS Gateway for Android** app (sms-gate.app).
+That app runs on a team phone and sends from the phone's own SIM, so the cost is whatever the SIM plan charges for SMS. Most Indian plans include free SMS each day.
+
+1. On a spare Android phone with a SIM, install "SMS Gateway for Android" from sms-gate.app or the Play Store.
+2. Turn on **Local Server**, tap Start, and note the phone's local IP, username and password.
+3. Connect the phone and the laptop to the same WiFi or hotspot.
+4. In `.env`, set:
+   ```
+   SMS_PROVIDER=android
+   SMS_GATEWAY_URL=http://<phone-ip>:8080/message
+   SMS_GATEWAY_USER=<username>
+   SMS_GATEWAY_PASS=<password>
+   SUPERVISOR_PHONE=+91XXXXXXXXXX
+   ```
+5. Restart, run `curl -X POST localhost:8000/api/v1/sms/test`, and check `GET /api/v1/deliveries`.
+
+If the phone and the laptop can't share a network, use the app's **Cloud Server** mode instead. Set `SMS_GATEWAY_URL=https://api.sms-gate.app/3rdparty/v1/message` with the cloud credentials the app shows.
+The paid alternative is `SMS_PROVIDER=fast2sms` with `FAST2SMS_API_KEY`. `SMS_PROVIDER=console` only logs messages and sends nothing.
 
 Each SMS is sent in the background, so a slow SMS never delays sensor data. Each attempt is recorded as queued, then sent or failed.
 Who gets an SMS: the supervisor for every warning or danger alert, and every worker as well for danger alerts. Alerts are de-duplicated, so a condition that stays on doesn't send repeated SMS.
-With `SMS_PROVIDER=console`, nothing is sent and messages are only logged.
 
 ## Tests
 ```bash

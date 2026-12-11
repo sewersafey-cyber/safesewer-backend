@@ -30,3 +30,25 @@ def test_fast2sms_path(monkeypatch):
             time.sleep(0.1)
         assert d["status"] == "sent"
         assert sent[0]["numbers"] == "9876543210" and sent[0]["route"] == "q"
+
+
+def test_android_gateway_path(monkeypatch):
+    sent = []
+
+    class R:
+        status_code = 202
+        text = '{"id":"x","state":"Pending"}'
+
+    monkeypatch.setattr(settings, "sms_provider", "android")
+    monkeypatch.setattr(settings, "sms_gateway_url", "http://192.168.1.50:8080/message")
+    monkeypatch.setattr(notify.httpx, "post", lambda url, **kw: sent.append((url, kw)) or R())
+    with TestClient(app) as c:
+        assert c.post("/api/v1/sms/test", json={"to": "9876543210"}).json()["status"] == "queued"
+        for _ in range(50):
+            d = next(x for x in c.get("/api/v1/deliveries").json() if "test message" in x["body"] and x["to"] == "9876543210")
+            if d["status"] != "queued":
+                break
+            time.sleep(0.1)
+        assert d["status"] == "sent"
+        url, kw = sent[0]
+        assert kw["json"]["phoneNumbers"] == ["+919876543210"] and "text" in kw["json"]["textMessage"]

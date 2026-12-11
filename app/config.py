@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     device_keys: str = "SS-PN-001:dev-key-001,SS-PN-002:dev-key-002"
     sms_provider: str = "console"
     fast2sms_api_key: str = ""
+    # Free option: "SMS Gateway for Android" app (sms-gate.app) on a phone with a SIM.
+    # Local mode: http://<phone-ip>:8080/message  Cloud mode: https://api.sms-gate.app/3rdparty/v1/message
+    sms_gateway_url: str = ""
+    sms_gateway_user: str = ""
+    sms_gateway_pass: str = ""
     supervisor_phone: str = "+910000000000"
     offline_after_s: int = 120
     # Signs login tokens. Set a long random value in .env; if empty, a new one is made at each start.
