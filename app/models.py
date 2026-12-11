@@ -14,6 +14,7 @@ class Manhole(Base):
     __tablename__ = "manholes"
     id: Mapped[str] = mapped_column(String(20), primary_key=True)  # MH-PN-001
     name: Mapped[str] = mapped_column(String(100))
+    area: Mapped[str] = mapped_column(String(100), default="")
     lat: Mapped[float] = mapped_column(Float)
     lon: Mapped[float] = mapped_column(Float)
     depth_cm: Mapped[float] = mapped_column(Float, default=150.0)
@@ -64,6 +65,7 @@ class Alert(Base):
     type: Mapped[str] = mapped_column(String(30))
     level: Mapped[str] = mapped_column(String(10))
     detail: Mapped[str] = mapped_column(Text, default="")
+    sensor: Mapped[str | None] = mapped_column(String(20), nullable=True)
     simulated: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     status: Mapped[str] = mapped_column(String(15), default="open")

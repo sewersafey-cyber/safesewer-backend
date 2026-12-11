@@ -35,14 +35,14 @@ def _level(value: float, limits: tuple[float, float]) -> str | None:
     return None
 
 
-def evaluate(db: Session, r: Reading, mh: Manhole) -> list[tuple[str, str, str]]:
-    """Return list of (type, level, detail) that are currently true."""
-    found: list[tuple[str, str, str]] = []
+def evaluate(db: Session, r: Reading, mh: Manhole) -> list[tuple[str, str, str, str | None]]:
+    """Return list of (type, level, detail, sensor) that are currently true."""
+    found: list[tuple[str, str, str, str | None]] = []
 
     gas_level = None
     if r.gas_warm:
         base = gas_baseline(db, mh.id)
-        parts = []
+        parts, worst, worst_rise = [], None, -1
         for g in GASES:
             v, b = getattr(r, g), base[g]
             if v is None or b is None:
@@ -50,16 +50,18 @@ def evaluate(db: Session, r: Reading, mh: Manhole) -> list[tuple[str, str, str]]
             lvl = _level(v - b, C.GAS_RISE_LIMITS[g])
             if lvl:
                 parts.append(f"{g} raw {v} vs baseline {b}")
+                if v - b > worst_rise:
+                    worst, worst_rise = g, v - b
                 gas_level = "danger" if "danger" in (lvl, gas_level) else "warning"
         if gas_level:
-            found.append(("gas_rise", gas_level, "; ".join(parts) + " (trend only, not ppm)"))
+            found.append(("gas_rise", gas_level, "; ".join(parts) + " (trend only, not ppm)", worst))
 
     stagnant = False
     if r.water_level_cm is not None:
         frac = r.water_level_cm / mh.depth_cm
         lvl = _level(frac, C.WATER_LIMITS)
         if lvl:
-            found.append(("water_rise", lvl, f"water {r.water_level_cm:.0f} cm of {mh.depth_cm:.0f} cm"))
+            found.append(("water_rise", lvl, f"water {r.water_level_cm:.0f} cm of {mh.depth_cm:.0f} cm", "ultrasonic"))
         if frac >= C.STAGNANT_MIN_LEVEL_FRAC:
             since = r.ts - timedelta(minutes=C.settings.stagnant_window_min)
             window = db.scalars(
@@ -71,13 +73,13 @@ def evaluate(db: Session, r: Reading, mh: Manhole) -> list[tuple[str, str, str]]
             if window and oldest and oldest <= since and max(window) - min(window) < C.STAGNANT_MAX_CHANGE_CM:
                 stagnant = True
                 found.append(("water_stagnant", "warning",
-                              f"water ~{r.water_level_cm:.0f} cm, not draining for {C.settings.stagnant_window_min} min"))
+                              f"water ~{r.water_level_cm:.0f} cm, not draining for {C.settings.stagnant_window_min} min", "ultrasonic"))
 
     if stagnant and gas_level:
-        found.append(("gas_and_stagnant", "danger", "gas trend rising while water is not draining"))
+        found.append(("gas_and_stagnant", "danger", "gas trend rising while water is not draining", None))
 
     if r.battery_v is not None and r.battery_v < C.LOW_BATTERY_V:
-        found.append(("low_battery", "info", f"battery {r.battery_v:.2f} V"))
+        found.append(("low_battery", "info", f"battery {r.battery_v:.2f} V", "battery"))
     return found
 
 
@@ -88,19 +90,20 @@ def message_for(a: Alert, mh: Manhole) -> str:
 def apply(db: Session, r: Reading, mh: Manhole) -> list[Alert]:
     """Open new alerts (deduplicated) and close ones that cleared. Returns new alerts."""
     current = evaluate(db, r, mh)
-    current_types = {t: lvl for t, lvl, _ in current}
+    current_types = {c[0] for c in current}
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == mh.id, Alert.status != "closed",
                                                  Alert.type != "device_offline")).all()
     open_by_type = {a.type: a for a in open_alerts}
 
     new: list[Alert] = []
-    for t, lvl, detail in current:
+    for t, lvl, detail, sensor in current:
         existing = open_by_type.get(t)
         if existing and (existing.level == lvl or existing.level == "danger"):
             continue  # same level, or keep the danger alert open until it clears
         if existing:
             existing.status, existing.closed_at = "closed", utcnow()
-        a = Alert(manhole_id=mh.id, type=t, level=lvl, detail=detail, simulated=r.simulated, created_at=utcnow())
+        a = Alert(manhole_id=mh.id, type=t, level=lvl, detail=detail, sensor=sensor, simulated=r.simulated,
+                  created_at=utcnow())
         db.add(a)
         db.flush()
         new.append(a)

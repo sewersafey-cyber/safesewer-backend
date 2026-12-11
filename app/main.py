@@ -27,6 +27,14 @@ from .simulator import sim
 logging.basicConfig(level=logging.INFO)
 
 
+async def scores_loop():
+    from .scoring import score_all
+    while True:
+        with SessionLocal() as db:
+            await asyncio.to_thread(score_all, db)
+        await asyncio.sleep(settings.scores_every_s)
+
+
 async def offline_watch():
     while True:
         await asyncio.sleep(30)
@@ -39,7 +47,12 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         seed(db)
+        if settings.sim_enabled and settings.seed_history_days > 0:
+            from .history import backfill
+            backfill(db, settings.seed_history_days)
     tasks = [asyncio.create_task(offline_watch())]
+    if settings.scores_every_s > 0:
+        tasks.append(asyncio.create_task(scores_loop()))
     if settings.sim_enabled:
         tasks.append(asyncio.create_task(sim.run(settings.sim_interval_s)))
     yield
@@ -65,8 +78,9 @@ def to_naive_utc(dt: datetime | None) -> datetime | None:
 # ---------- serializers ----------
 def alert_out(a: Alert) -> dict:
     return {"id": f"AL-{a.pk:06d}", "manhole_id": a.manhole_id, "type": a.type, "level": a.level,
-            "message_key": f"alert.{a.type}.{a.level}", "detail": a.detail, "simulated": a.simulated,
-            "created_at": iso(a.created_at), "status": a.status, "acknowledged_by": a.acknowledged_by,
+            "message_key": f"alert.{a.type}.{a.level}", "detail": a.detail, "sensor": a.sensor,
+            "simulated": a.simulated, "created_at": iso(a.created_at), "status": a.status,
+            "acknowledged_by": a.acknowledged_by, "condition_cleared_at": iso(a.closed_at),
             "safety": SAFETY_FOOTER}
 
 
@@ -84,19 +98,32 @@ def latest_score(db: Session, mh_id: str) -> dict | None:
     return s.payload if s else None
 
 
+def _score(scores: dict | None, key: str) -> float | None:
+    part = (scores or {}).get(key)
+    return part.get("score") if isinstance(part, dict) else None
+
+
 def manhole_out(db: Session, mh: Manhole) -> dict:
     last = db.scalar(select(Reading).where(Reading.manhole_id == mh.id).order_by(Reading.ts.desc()).limit(1))
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == mh.id, Alert.status != "closed")).all()
-    status = "normal"
+    dev = db.scalar(select(Device).where(Device.manhole_id == mh.id))
+    # "no_alert" on purpose: the system never calls a manhole "safe"
+    status = "no_alert"
+    if dev is None or dev.last_seen is None or (utcnow() - dev.last_seen).total_seconds() > settings.offline_after_s:
+        status = "offline"
     if any(a.level == "danger" for a in open_alerts):
         status = "danger"
-    elif any(a.level == "warning" for a in open_alerts):
+    elif any(a.level == "warning" for a in open_alerts) and status != "offline":
         status = "warning"
-    dev = db.scalar(select(Device).where(Device.manhole_id == mh.id))
-    return {"id": mh.id, "name": mh.name, "lat": mh.lat, "lon": mh.lon, "depth_cm": mh.depth_cm,
-            "downstream_id": mh.downstream_id, "device_id": dev.id if dev else None,
-            "simulated": bool(dev and dev.simulated), "status": status, "open_alerts": len(open_alerts),
-            "latest": reading_out(last), "scores": latest_score(db, mh.id)}
+    scores = latest_score(db, mh.id)
+    upstream = db.scalars(select(Manhole.id).where(Manhole.downstream_id == mh.id)).all()
+    return {"id": mh.id, "name": mh.name, "area": mh.area, "lat": mh.lat, "lon": mh.lon, "depth_cm": mh.depth_cm,
+            "upstream": list(upstream), "downstream": [mh.downstream_id] if mh.downstream_id else [],
+            "device_id": dev.id if dev else None, "simulated": bool(dev and dev.simulated), "status": status,
+            "open_alerts": len(open_alerts), "last_seen": iso(dev.last_seen) if dev else None,
+            "latest": reading_out(last),
+            "shi_score": _score(scores, "shi"), "drp_score": _score(scores, "drp"),
+            "scores": scores}
 
 
 def get_mh(db: Session, mh_id: str) -> Manhole:
@@ -139,8 +166,9 @@ def manhole_readings(mh_id: str, start: datetime | None = Query(None, alias="fro
     end_ = to_naive_utc(end) or utcnow()
     start_ = to_naive_utc(start) or end_ - timedelta(hours=1)
     rows = db.scalars(select(Reading).where(Reading.manhole_id == mh_id, Reading.ts >= start_, Reading.ts <= end_)
-                      .order_by(Reading.ts.desc()).limit(min(limit, 20000))).all()
-    return [reading_out(r) for r in reversed(rows)]
+                      .order_by(Reading.ts.desc()).limit(min(limit, 50000))).all()
+    return {"manhole_id": mh_id, "simulated": any(r.simulated for r in rows),
+            "readings": [reading_out(r) for r in reversed(rows)]}
 
 
 @api.get("/manholes/{mh_id}/water-level")
@@ -213,12 +241,21 @@ def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db)):
 
 
 # ---------- workers, tasks, check-ins, emergency ----------
+def worker_out(w: Worker) -> dict:
+    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone}
+
+
+@api.get("/workers")
+def list_workers(db: Session = Depends(get_db)):
+    return [worker_out(w) for w in db.scalars(select(Worker).order_by(Worker.id)).all()]
+
+
 @api.get("/workers/{worker_id}")
 def get_worker(worker_id: str, db: Session = Depends(get_db)):
     w = db.get(Worker, worker_id)
     if not w:
         raise HTTPException(404, "unknown worker")
-    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone}
+    return worker_out(w)
 
 
 class PushIn(BaseModel):
@@ -243,10 +280,12 @@ def task_out(t: Task) -> dict:
 
 
 @api.get("/tasks")
-def list_tasks(worker_id: str | None = None, db: Session = Depends(get_db)):
+def list_tasks(worker_id: str | None = None, manhole_id: str | None = None, db: Session = Depends(get_db)):
     q = select(Task).order_by(Task.created_at.desc())
     if worker_id:
         q = q.where(Task.worker_id == worker_id)
+    if manhole_id:
+        q = q.where(Task.manhole_id == manhole_id)
     return [task_out(t) for t in db.scalars(q).all()]
 
 
@@ -265,7 +304,8 @@ def create_task(body: TaskIn, db: Session = Depends(get_db)):
     get_mh(db, body.manhole_id)
     if not db.get(Worker, body.worker_id):
         raise HTTPException(404, "unknown worker")
-    n = (db.query(Task).count() or 0) + 1
+    last = db.scalar(select(Task.id).order_by(Task.id.desc()).limit(1))
+    n = int(last.split("-")[1]) + 1 if last else 1
     t = Task(id=f"TK-{n:04d}", manhole_id=body.manhole_id, worker_id=body.worker_id, type=body.type,
              title_key=body.title_key or f"task.{body.type}", due_at=to_naive_utc(body.due_at),
              assigned_by=body.assigned_by, note=body.note)
@@ -344,11 +384,34 @@ def emergency(body: EmergencyIn, db: Session = Depends(get_db)):
     return {"ok": True, "emergency_id": e.id, "sms_status": d.status}
 
 
+def emergency_out(e: Emergency) -> dict:
+    return {"id": e.id, "worker_id": e.worker_id, "manhole_id": e.manhole_id, "ts": iso(e.ts), "lat": e.lat,
+            "lon": e.lon, "status": e.status}
+
+
 @api.get("/emergencies")
-def list_emergencies(db: Session = Depends(get_db)):
-    return [{"id": e.id, "worker_id": e.worker_id, "manhole_id": e.manhole_id, "ts": iso(e.ts), "lat": e.lat,
-             "lon": e.lon, "status": e.status}
-            for e in db.scalars(select(Emergency).order_by(Emergency.id.desc()).limit(50)).all()]
+def list_emergencies(status: str | None = None, db: Session = Depends(get_db)):
+    q = select(Emergency).order_by(Emergency.id.desc()).limit(50)
+    if status:
+        q = q.where(Emergency.status == status)
+    return [emergency_out(e) for e in db.scalars(q).all()]
+
+
+class ResolveIn(BaseModel):
+    by: str = "supervisor"
+    note: str = ""
+
+
+@api.post("/emergencies/{emergency_id}/resolve")
+def resolve_emergency(emergency_id: int, body: ResolveIn = Body(default_factory=ResolveIn),
+                      db: Session = Depends(get_db)):
+    e = db.get(Emergency, emergency_id)
+    if not e:
+        raise HTTPException(404, "unknown emergency")
+    e.status = "resolved"
+    audit(db, body.by, "emergency_resolved", str(e.id), note=body.note)
+    db.commit()
+    return emergency_out(e)
 
 
 # ---------- network, methane, compare, suggestions ----------
@@ -371,18 +434,32 @@ def methane_events(db: Session = Depends(get_db)):
                         "baseline_mq4_raw": e.baseline_mq4_raw, "simulated": e.simulated} for e in rows]}
 
 
+def parse_interval(v: str) -> tuple[datetime, datetime]:
+    try:
+        f, t = v.split("/")
+        return to_naive_utc(datetime.fromisoformat(f.replace("Z", "+00:00"))), \
+            to_naive_utc(datetime.fromisoformat(t.replace("Z", "+00:00")))
+    except ValueError:
+        raise HTTPException(400, "intervals must be FROM/TO in ISO format")
+
+
 @api.get("/compare")
-def compare(manhole_id: str, at: datetime | None = None, window_h: float = 2, db: Session = Depends(get_db)):
-    """Before/after around a time, e.g. a cleaning. Default 'at' = last finished task for that manhole."""
-    get_mh(db, manhole_id)
+def compare(manhole_id: str, before: str | None = None, after: str | None = None, at: datetime | None = None,
+            window_h: float = 2, db: Session = Depends(get_db)):
+    """Before/after comparison. Either before=FROM/TO&after=FROM/TO, or at= (default: the last finished
+    task for that manhole) with window_h hours on each side."""
+    mh = get_mh(db, manhole_id)
+    if before and after:
+        return analytics.compare(db, mh, parse_interval(before), parse_interval(after))
     at_ = to_naive_utc(at)
     if at_ is None:
         t = db.scalar(select(Task).where(Task.manhole_id == manhole_id, Task.done_at.is_not(None))
                       .order_by(Task.done_at.desc()).limit(1))
         if not t:
-            raise HTTPException(400, "give ?at= or finish a task for this manhole first")
+            raise HTTPException(400, "give before= and after=, or at=, or finish a task for this manhole first")
         at_ = t.done_at
-    return analytics.compare(db, manhole_id, at_, window_h)
+    w = timedelta(hours=window_h)
+    return analytics.compare(db, mh, (at_ - w, at_), (at_, at_ + w))
 
 
 @api.get("/suggestions")
@@ -409,6 +486,31 @@ def devices(db: Session = Depends(get_db)):
 def audit_list(limit: int = 200, db: Session = Depends(get_db)):
     return [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target, "detail": a.detail}
             for a in db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)).all()]
+
+
+class AuditIn(BaseModel):
+    action: str
+    target: str = ""
+    detail: dict = {}
+    actor: str = "dashboard"
+
+
+@api.post("/audit")
+def audit_post(body: AuditIn, db: Session = Depends(get_db)):
+    db.add(AuditLog(actor=body.actor, action=body.action, target=body.target, detail=body.detail))
+    db.commit()
+    return {"ok": True}
+
+
+@api.get("/config/limits")
+def limits():
+    from . import config as C
+    return {"gas_rise_above_baseline_raw": {g: {"warning": w, "danger": d} for g, (w, d) in C.GAS_RISE_LIMITS.items()},
+            "water_level_fraction_of_depth": {"warning": C.WATER_LIMITS[0], "danger": C.WATER_LIMITS[1]},
+            "stagnant": {"min_level_fraction": C.STAGNANT_MIN_LEVEL_FRAC, "window_min": settings.stagnant_window_min,
+                         "max_change_cm": C.STAGNANT_MAX_CHANGE_CM},
+            "low_battery_v": C.LOW_BATTERY_V, "offline_after_s": settings.offline_after_s,
+            "note": "Fixed by the team. Raw ADC trends, not ppm. Never learned automatically."}
 
 
 @api.get("/deliveries")

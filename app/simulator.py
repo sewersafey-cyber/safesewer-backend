@@ -5,7 +5,7 @@ Scenarios (POST /api/v1/sim/scenario):
   blockage    - water rises at the chosen manhole and stays (not draining);
                 the upstream manhole backs up a little later; gas trend creeps up
   gas_rise    - gas trend climbs at the chosen manhole
-  rain_surge  - water rises at MH-PN-001 first, then MH-PN-002, then both drain
+  rain_surge  - water rises at the top of the line first, then each manhole downstream, then all drain
 """
 import asyncio
 import logging
@@ -14,18 +14,20 @@ import random
 from .db import SessionLocal
 from .ingest import GasRaw, Gps, ReadingIn, ingest
 from .models import Device, Manhole
+from .seed import FLOW_ORDER
 
 log = logging.getLogger("safesewer.sim")
 
-BASE_GAS = {"mq136": 620, "mq7": 480, "mq4": 900}
+BASE_GAS = {"mq136": 700, "mq7": 500, "mq4": 900}  # same as the history generator
 NORMAL_LEVEL = 25.0
 WARMUP_TICKS = 3
 
 
 class NodeState:
-    def __init__(self, device_id: str, manhole_id: str, lat: float, lon: float, depth: float):
+    def __init__(self, device_id: str, manhole_id: str, lat: float, lon: float, depth: float, seq: int,
+                 upstream: str | None):
         self.device_id, self.manhole_id, self.lat, self.lon, self.depth = device_id, manhole_id, lat, lon, depth
-        self.seq = 0
+        self.seq, self.upstream, self.ticks = seq, upstream, 0
         self.level = NORMAL_LEVEL
         self.gas_extra = {"mq136": 0.0, "mq7": 0.0, "mq4": 0.0}
         self.battery = 4.1
@@ -43,15 +45,13 @@ class Simulator:
         with SessionLocal() as db:
             for d in db.query(Device).filter(Device.simulated.is_(True)).all():
                 mh = db.get(Manhole, d.manhole_id)
-                self.nodes[mh.id] = NodeState(d.id, mh.id, mh.lat, mh.lon, mh.depth_cm)
+                up = db.query(Manhole.id).filter(Manhole.downstream_id == mh.id).scalar()
+                self.nodes[mh.id] = NodeState(d.id, mh.id, mh.lat, mh.lon, mh.depth_cm, d.last_seq or 0, up)
 
     def set_scenario(self, scenario: str, manhole_id: str | None) -> None:
         self.scenario = scenario
         self.target = manhole_id or "MH-PN-002"
         self.tick_in_scenario = 0
-
-    def _upstream_of(self, mh_id: str) -> str | None:
-        return next((m for m in self.nodes if m != mh_id), None)
 
     def _step_node(self, n: NodeState) -> None:
         t, sc = self.tick_in_scenario, self.scenario
@@ -61,13 +61,13 @@ class Simulator:
         if sc == "blockage":
             if n.manhole_id == self.target:
                 goal_level, gas_goal = n.depth * 0.70, {"mq136": 500, "mq7": 150, "mq4": 450}
-            elif n.manhole_id == self._upstream_of(self.target) and t > 8:
+            elif self.target in self.nodes and n.manhole_id == self.nodes[self.target].upstream and t > 8:
                 goal_level = n.depth * 0.55
         elif sc == "gas_rise" and n.manhole_id == self.target:
             gas_goal = {"mq136": 900, "mq7": 400, "mq4": 800}
             rate = 2.0
         elif sc == "rain_surge":
-            delay = 0 if n.manhole_id == "MH-PN-001" else 4
+            delay = 4 * FLOW_ORDER.index(n.manhole_id) if n.manhole_id in FLOW_ORDER else 0
             if delay <= t < delay + 12:
                 goal_level, rate = n.depth * 0.75, 8.0
             elif t >= delay + 12:
@@ -84,14 +84,15 @@ class Simulator:
 
     def make_reading(self, n: NodeState) -> ReadingIn:
         n.seq += 1
+        n.ticks += 1
         gas = {g: int(min(4095, BASE_GAS[g] + n.gas_extra[g] + random.gauss(0, 15))) for g in BASE_GAS}
         return ReadingIn(
             device_id=n.device_id, seq=n.seq, simulated=True, fw="sim-0.1",
-            gas_raw=GasRaw(**gas), gas_warm=n.seq > WARMUP_TICKS,
+            gas_raw=GasRaw(**gas), gas_warm=n.ticks > WARMUP_TICKS,
             water_distance_cm=round(n.depth - max(0.0, n.level), 1),
             temp_c=round(27 + random.uniform(-0.5, 0.5), 1), rh_pct=round(82 + random.uniform(-2, 2), 1),
             gps=Gps(lat=n.lat, lon=n.lon, fix=True), battery_v=round(n.battery, 2),
-            rssi_dbm=random.randint(-75, -60), uptime_s=n.seq * 5,
+            rssi_dbm=random.randint(-75, -60), uptime_s=n.ticks * 5,
         )
 
     def tick(self) -> None:

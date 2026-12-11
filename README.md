@@ -3,7 +3,7 @@
 The shared API for the SafeSewer website, the cleaner app and the DRP/SHI module.
 It follows the data contract in the project folder (`contracts/data-contract-v0.1.md`, currently at v0.2).
 
-**Status:** this is a demo prototype. Both nodes are **simulated** right now, and every simulated reading,
+**Status:** this is a demo prototype. All 4 demo manholes (MH-PN-003 -> 001 -> 002 -> 004) are **simulated** right now, and every simulated reading,
 alert and report is flagged `simulated: true`. Nothing has been tested with real hardware yet.
 
 ## Safety rules built into the code
@@ -23,6 +23,13 @@ Open http://localhost:8000/docs for the interactive API page.
 
 SQLite is used by default. For Supabase, set `DATABASE_URL` to its Postgres connection string.
 
+## Simulated history and DRP/SHI
+On an empty database, the backend fills in `SEED_HISTORY_DAYS` (default 14) days of **simulated** history, using the DRP/SHI team's generator.
+This history skips the alert rules, so no old alerts appear. Startup takes about 5 seconds on SQLite.
+The DRP/SHI module, vendored in `safesewer_analytics/` (owned by Rushikesh, do not edit here), runs every `SCORES_EVERY_S` seconds (default 60).
+Its results are stored the same way as `POST /manholes/{id}/scores`.
+If you change the database tables, delete `safesewer.db`. There are no migrations yet.
+
 ## Demo scenarios (simulator)
 ```bash
 curl -X POST localhost:8000/api/v1/sim/scenario -H "content-type: application/json" \
@@ -34,12 +41,12 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | Area | Endpoints |
 |---|---|
 | Readings | `POST /readings` (header `X-Device-Key`) |
-| Manholes | `GET /manholes`, `GET /manholes/{id}`, `GET /manholes/{id}/readings` |
+| Manholes | `GET /manholes`, `GET /manholes/{id}`, `GET /manholes/{id}/readings` (returns `{manhole_id, simulated, readings}`) |
 | DRP/SHI | `GET /manholes/{id}/water-level` (14 days by default; null = failed reading), `POST`/`GET /manholes/{id}/scores` (stored and returned as-is) |
 | Alerts | `GET /alerts?status=open`, `POST /alerts/{id}/ack` `{by}` |
-| App | `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies` |
-| Analysis | `GET /network/first-change`, `GET /methane/hotspots`, `GET /methane/events`, `GET /compare`, `GET /suggestions` |
-| Admin | `GET /devices`, `GET /audit`, `GET /deliveries`, `GET /export.csv`, `GET /report.pdf` |
+| App | `GET /workers`, `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies`, `POST /emergencies/{id}/resolve` |
+| Analysis | `GET /network/first-change`, `GET /methane/hotspots`, `GET /methane/events`, `GET /compare?manhole_id=&before=FROM/TO&after=FROM/TO`, `GET /suggestions` |
+| Admin | `GET /devices`, `GET /audit`, `POST /audit`, `GET /config/limits`, `GET /deliveries`, `GET /export.csv`, `GET /report.pdf` |
 | Demo | `POST /sim/scenario`, `GET /sim/status` |
 
 ## Alert rules (fixed)
@@ -53,6 +60,8 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | low_battery | Below 3.5 V (info) |
 
 ## SMS
+Manhole `status` is `no_alert`, `warning`, `danger` or `offline`. It is never "safe".
+
 `SMS_PROVIDER=console` only logs each message and records it in `/deliveries`, so nothing is sent.
 `fast2sms` is wired up as one option. Pick the final provider before the demo.
 

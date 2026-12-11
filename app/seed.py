@@ -1,26 +1,31 @@
-"""Demo data: 2 manholes, 2 devices (simulated), 1 worker, 1 task. Pune placeholders."""
+"""Demo data: 4 manholes in a line (003 -> 001 -> 002 -> 004), all SIMULATED devices,
+1 worker, 1 task. Coordinates are placeholders near Shivajinagar, Pune."""
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .models import Device, Manhole, Task, Worker
 
+MANHOLES = [
+    # id, name, area, lat, lon, downstream
+    ("MH-PN-003", "Manhole 3 (top of line)", "Shivajinagar", 18.5320, 73.8460, "MH-PN-001"),
+    ("MH-PN-001", "Manhole 1 (upstream)", "Shivajinagar", 18.5308, 73.8474, "MH-PN-002"),
+    ("MH-PN-002", "Manhole 2 (downstream)", "Shivajinagar", 18.5296, 73.8489, "MH-PN-004"),
+    ("MH-PN-004", "Manhole 4 (end of line)", "Shivajinagar", 18.5285, 73.8503, None),
+]
+# Order along the flow, used by the simulator for delays
+FLOW_ORDER = [m[0] for m in MANHOLES]
+
 
 def seed(db: Session) -> None:
     if db.get(Manhole, "MH-PN-001"):
         return
-    db.add_all([
-        # Placeholder coordinates near Shivajinagar, Pune. Replace with real ones.
-        Manhole(id="MH-PN-001", name="Manhole 1 (upstream)", lat=18.5308, lon=73.8474, depth_cm=150,
-                downstream_id="MH-PN-002"),
-        Manhole(id="MH-PN-002", name="Manhole 2 (downstream)", lat=18.5296, lon=73.8489, depth_cm=150),
-    ])
+    for mid, name, area, lat, lon, down in MANHOLES:
+        db.add(Manhole(id=mid, name=name, area=area, lat=lat, lon=lon, depth_cm=150, downstream_id=down))
     db.flush()
-    db.add_all([
-        Device(id="SS-PN-001", manhole_id="MH-PN-001", simulated=settings.sim_enabled),
-        Device(id="SS-PN-002", manhole_id="MH-PN-002", simulated=settings.sim_enabled),
-        Worker(id="W-001", name="Demo Worker", phone="+910000000001", lang="mr",
-               supervisor_phone=settings.supervisor_phone),
-    ])
+    for mid, *_ in MANHOLES:
+        db.add(Device(id=mid.replace("MH", "SS"), manhole_id=mid, simulated=settings.sim_enabled))
+    db.add(Worker(id="W-001", name="Demo Worker", phone="+910000000001", lang="mr",
+                  supervisor_phone=settings.supervisor_phone))
     db.flush()
     db.add(Task(id="TK-0001", manhole_id="MH-PN-002", worker_id="W-001", type="inspection",
                 title_key="task.inspection", assigned_by="supervisor", note="Demo task"))

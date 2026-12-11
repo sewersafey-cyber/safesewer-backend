@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     offline_after_s: int = 120
     # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
     stagnant_window_min: float = 20
+    # Days of SIMULATED history to backfill on an empty database (0 = off)
+    seed_history_days: int = 14
+    # Run the DRP/SHI module inside the backend every N seconds (0 = off)
+    scores_every_s: int = 60
 
     def device_key_map(self) -> dict[str, str]:
         out = {}

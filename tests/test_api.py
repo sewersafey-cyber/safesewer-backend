@@ -11,13 +11,30 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
 
 KEY = {"X-Device-Key": "dev-key-001"}
-T0 = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+T0 = datetime(2030, 1, 1, 10, 0, tzinfo=timezone.utc)  # after the backfilled history
 
 
 def reading(seq, minutes, mq136=600, mq4=900, dist=125.0, warm=True, dev="SS-PN-001"):
     return {"device_id": dev, "seq": seq, "ts": (T0 + timedelta(minutes=minutes)).isoformat(),
             "gas_raw": {"mq136": mq136, "mq7": 480, "mq4": mq4}, "gas_warm": warm,
             "water_distance_cm": dist, "battery_v": 4.0}
+
+
+def test_history_and_scores():
+    from app.history import backfill
+    from app.db import SessionLocal
+    from app.scoring import score_all
+    with TestClient(app) as c:
+        with SessionLocal() as db:
+            n = backfill(db, 3)
+            assert n > 4 * 3 * 2800
+            score_all(db)
+        wl = c.get("/api/v1/manholes/MH-PN-002/water-level").json()
+        assert wl["simulated"] is True and len(wl["points"]) > 3 * 2800
+        m = c.get("/api/v1/manholes/MH-PN-002").json()
+        assert m["scores"]["manhole_id"] == "MH-PN-002" and "shi" in m["scores"]
+        assert m["upstream"] == ["MH-PN-001"] and m["downstream"] == ["MH-PN-004"]
+        assert c.get("/api/v1/alerts?status=open").json() == []  # history never triggers alerts
 
 
 def test_flow():
@@ -67,4 +84,16 @@ def test_flow():
         cmp_ = c.get("/api/v1/compare", params={"manhole_id": "MH-PN-001",
                                                 "at": (T0 + timedelta(minutes=6)).isoformat()}).json()
         assert cmp_["before"]["readings"] > 0 and cmp_["after"]["readings"] > 0
-        assert len(c.get("/api/v1/manholes").json()) == 2
+        assert len(c.get("/api/v1/manholes").json()) == 4
+        assert c.get("/api/v1/manholes/MH-PN-001/readings").json()["manhole_id"] == "MH-PN-001"
+        iv = lambda a, b: f"{(T0 + timedelta(minutes=a)).isoformat()}/{(T0 + timedelta(minutes=b)).isoformat()}"
+        cmp2 = c.get("/api/v1/compare", params={"manhole_id": "MH-PN-001", "before": iv(0, 6),
+                                                "after": iv(6, 12)}).json()
+        assert cmp2["after"]["water_level_peak_cm"] == 125.0
+        assert c.get("/api/v1/workers").json()[0]["id"] == "W-001"
+        assert c.post("/api/v1/emergencies/1/resolve").json()["status"] == "resolved"
+        assert c.get("/api/v1/tasks", params={"manhole_id": "MH-PN-002"}).json()[0]["id"] == "TK-0001"
+        assert c.post("/api/v1/audit", json={"action": "export_pdf", "detail": {"action": "x"}}).json()["ok"]
+        fc = c.get("/api/v1/network/first-change").json()
+        assert {"from": "MH-PN-001", "to": "MH-PN-002"} in fc["links"]
+        assert c.get("/api/v1/config/limits").json()["gas_rise_above_baseline_raw"]["mq4"]["danger"] == 700
