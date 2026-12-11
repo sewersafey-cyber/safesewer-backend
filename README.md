@@ -52,7 +52,7 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | Manholes | `GET /manholes`, `GET /manholes/{id}`, `GET /manholes/{id}/readings` (returns `{manhole_id, simulated, readings}`) |
 | DRP/SHI | `GET /manholes/{id}/water-level` (14 days by default; null = failed reading), `POST`/`GET /manholes/{id}/scores` (stored and returned as-is) |
 | Alerts | `GET /alerts?status=open`, `POST /alerts/{id}/ack` `{by}` |
-| App | `GET /workers`, `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies`, `POST /emergencies/{id}/resolve` |
+| App | `POST /auth/login`, `GET /auth/me`, `GET /workers`, `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies`, `POST /emergencies/{id}/resolve` |
 | Analysis | `GET /network/first-change`, `GET /methane/hotspots`, `GET /methane/events`, `GET /compare?manhole_id=&before=FROM/TO&after=FROM/TO`, `GET /suggestions` |
 | Admin | `GET /devices`, `GET /audit`, `POST /audit`, `GET /config/limits`, `GET /deliveries`, `GET /export.csv`, `GET /report.pdf` |
 | Demo | `POST /sim/scenario`, `GET /sim/status` |

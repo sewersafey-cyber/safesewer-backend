@@ -42,9 +42,25 @@ async def offline_watch():
             rules.check_offline(db)
 
 
+def _add_missing_columns():
+    """Tiny migration for databases created before a column existed."""
+    from sqlalchemy import inspect, text
+    cols = {c["name"] for c in inspect(engine).get_columns("workers")}
+    if "pin_hash" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE workers ADD COLUMN pin_hash VARCHAR(200)"))
+    with SessionLocal() as db:
+        w = db.get(Worker, "W-001")
+        if w and not w.pin_hash:
+            from .auth import hash_pin
+            w.phone, w.pin_hash = "+919876543210", hash_pin("1234")
+            db.commit()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)
+    _add_missing_columns()
     with SessionLocal() as db:
         seed(db)
         if settings.sim_enabled and settings.seed_history_days > 0:
@@ -243,6 +259,33 @@ def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db)):
 # ---------- workers, tasks, check-ins, emergency ----------
 def worker_out(w: Worker) -> dict:
     return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone}
+
+
+class LoginIn(BaseModel):
+    phone: str
+    pin: str
+
+
+@api.post("/auth/login")
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    from .auth import check_pin, make_token, normalize_phone
+    phone = normalize_phone(body.phone)
+    w = next((w for w in db.scalars(select(Worker)).all() if normalize_phone(w.phone) == phone), None)
+    if not w or not check_pin(body.pin, w.pin_hash):
+        raise HTTPException(401, "wrong phone or PIN")
+    audit(db, w.id, "login")
+    db.commit()
+    return {"token": make_token(w.id), "worker": worker_out(w)}
+
+
+@api.get("/auth/me")
+def me(authorization: str | None = Header(None), db: Session = Depends(get_db)):
+    from .auth import read_token
+    wid = read_token((authorization or "").removeprefix("Bearer ").strip())
+    w = db.get(Worker, wid) if wid else None
+    if not w:
+        raise HTTPException(401, "not logged in")
+    return worker_out(w)
 
 
 @api.get("/workers")

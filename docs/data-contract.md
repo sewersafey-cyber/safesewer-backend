@@ -10,7 +10,8 @@ v0.3 (11 Dec):
 - `GET /compare?manhole_id=&before=FROM/TO&after=FROM/TO` returns water avg/peak, minutes above warning, recovery events/avg/not achieved, and MQ averages.
 - `GET /network/first-change` returns `{event_window, first, order:[{manhole_id, first_change_at, metric, delta, unit}], links:[{from,to}], note}`.
 - New: `GET /workers`, `POST /emergencies/{id}/resolve`, `GET /tasks?manhole_id=`, `POST /audit {action,target,detail}`, `GET /config/limits`.
-- 14 days of simulated history are seeded on startup, and DRP/SHI runs inside the backend every 60 s.
+- 14 days of simulated history are seeded on startup, and DRP/SHI runs inside the backend every 300 s.
+- Worker login: `POST /auth/login {phone, pin}` returns `{token, worker:{id,name,phone,lang,supervisor_phone}}`, or 401 if wrong. `GET /auth/me` with `Authorization: Bearer <token>`. PINs are stored hashed (PBKDF2). Demo: W-001, 9876543210 / 1234. For the demo, the other endpoints do not require the token yet.
 
 v0.2: added workers, tasks, QR check-in, emergency and push (for the cleaner app).
 

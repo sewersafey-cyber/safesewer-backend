@@ -3,6 +3,7 @@
 from sqlalchemy.orm import Session
 
 from .config import settings
+from .auth import hash_pin
 from .models import Device, Manhole, Task, Worker
 
 MANHOLES = [
@@ -24,8 +25,9 @@ def seed(db: Session) -> None:
     db.flush()
     for mid, *_ in MANHOLES:
         db.add(Device(id=mid.replace("MH", "SS"), manhole_id=mid, simulated=settings.sim_enabled))
-    db.add(Worker(id="W-001", name="Demo Worker", phone="+910000000001", lang="mr",
-                  supervisor_phone=settings.supervisor_phone))
+    # Demo login: phone 9876543210, PIN 1234
+    db.add(Worker(id="W-001", name="Demo Worker", phone="+919876543210", lang="mr",
+                  supervisor_phone=settings.supervisor_phone, pin_hash=hash_pin("1234")))
     db.flush()
     db.add(Task(id="TK-0001", manhole_id="MH-PN-002", worker_id="W-001", type="inspection",
                 title_key="task.inspection", assigned_by="supervisor", note="Demo task"))

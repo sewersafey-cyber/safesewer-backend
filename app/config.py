@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     fast2sms_api_key: str = ""
     supervisor_phone: str = "+910000000000"
     offline_after_s: int = 120
+    # Signs login tokens. Set a long random value in .env; if empty, a new one is made at each start.
+    app_secret: str = ""
+    token_hours: int = 24 * 7
     # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
     stagnant_window_min: float = 20
     # Days of SIMULATED history to backfill on an empty database (0 = off)

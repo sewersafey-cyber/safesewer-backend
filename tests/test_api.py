@@ -95,6 +95,12 @@ def test_flow():
                                                 "after": iv(6, 12)}).json()
         assert cmp2["after"]["water_level_peak_cm"] == 125.0
         assert c.get("/api/v1/workers").json()[0]["id"] == "W-001"
+        assert c.post("/api/v1/auth/login", json={"phone": "9876543210", "pin": "0000"}).status_code == 401
+        lg = c.post("/api/v1/auth/login", json={"phone": "98765 43210", "pin": "1234"}).json()
+        assert lg["worker"]["id"] == "W-001"
+        me = c.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {lg['token']}"}).json()
+        assert me["id"] == "W-001"
+        assert c.get("/api/v1/auth/me", headers={"Authorization": "Bearer x.y"}).status_code == 401
         assert c.post("/api/v1/emergencies/1/resolve").json()["status"] == "resolved"
         assert c.get("/api/v1/tasks", params={"manhole_id": "MH-PN-002"}).json()[0]["id"] == "TK-0001"
         assert c.post("/api/v1/audit", json={"action": "export_pdf", "detail": {"action": "x"}}).json()["ok"]

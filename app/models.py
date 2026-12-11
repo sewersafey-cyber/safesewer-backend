@@ -105,6 +105,7 @@ class Worker(Base):
     phone: Mapped[str] = mapped_column(String(20))
     lang: Mapped[str] = mapped_column(String(2), default="mr")
     supervisor_phone: Mapped[str] = mapped_column(String(20))
+    pin_hash: Mapped[str | None] = mapped_column(String(200), nullable=True)  # pbkdf2, never the plain PIN
     push_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     push_provider: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
