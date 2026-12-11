@@ -1,0 +1,106 @@
+# SafeSewer data contract v0.2 (DRAFT, not agreed yet)
+
+v0.2: added workers, tasks, QR check-in, emergency and push (for the cleaner app).
+
+Shared by: website (Nandkishor), cleaner app (Ayush), DRP/SHI (Rushikesh), shared backend (owner not confirmed).
+Hardware is paused: both nodes are fed by a backend simulator for now, flagged `simulated: true`. Real ESP32s use the same payload later.
+Status: draft for the team to review. Nothing here is built or tested yet.
+
+## 1. IDs
+
+| Thing | Format | Demo values |
+|---|---|---|
+| Device (the box) | `SS-PN-###` | `SS-PN-001`, `SS-PN-002` (both simulated for now) |
+| Manhole (the place) | `MH-PN-###` | `MH-PN-001` (upstream), `MH-PN-002` (downstream) |
+
+A device is installed at one manhole. If a box is moved, only the mapping changes, so history stays with the manhole.
+
+## 2. Reading payload (simulator or ESP32 -> backend, every 30 s)
+
+`POST /api/v1/readings`  header `X-Device-Key: <per-device secret>`
+
+```json
+{
+  "device_id": "SS-PN-001",
+  "seq": 1842,
+  "ts": "2026-12-11T10:53:00Z",
+  "simulated": false,
+  "fw": "0.3.0",
+  "gas_raw": { "mq136": 812, "mq7": 455, "mq4": 1290 },
+  "gas_warm": true,
+  "water_distance_cm": 63.4,
+  "temp_c": 27.8,
+  "rh_pct": 81.2,
+  "gps": { "lat": 18.5308, "lon": 73.8474, "fix": true },
+  "battery_v": 3.92,
+  "rssi_dbm": -67,
+  "uptime_s": 5321
+}
+```
+
+Rules:
+- `gas_raw` = raw ESP32 ADC counts (0 to 4095). Never ppm. Labels on screens say "gas trend", not "concentration".
+- `gas_warm` = false during MQ warm-up. Backend stores those readings but does not alert on them.
+- `water_distance_cm` = sensor to water surface. Backend converts to water level using the manhole depth. Small distance = high water.
+- `seq` counts up on each send. Backend uses it to drop duplicates and spot missed readings.
+- `ts` may be missing if no GPS/NTP time. Backend then uses arrival time and marks it.
+- `simulated: true` for any fake node. Dashboard and app must show a "SIMULATED" tag.
+- Any field the sensor failed to read is sent as `null`, never 0.
+
+Backend reply: `{ "ok": true, "alerts": [ ...any new alerts for this manhole... ] }` so the box can beep locally.
+
+## 3. Alert object (backend -> dashboard, app, SMS)
+
+```json
+{
+  "id": "AL-000123",
+  "manhole_id": "MH-PN-002",
+  "type": "gas_rise | water_rise | water_stagnant | gas_and_stagnant | device_offline | low_battery",
+  "level": "info | warning | danger",
+  "message_key": "alert.gas_rise.danger",
+  "created_at": "2026-12-11T10:54:10Z",
+  "status": "open | acknowledged | closed",
+  "acknowledged_by": null
+}
+```
+
+- `message_key` is always `alert.<type>.<level>`. It lets the app show the text and voice in English, Hindi or Marathi.
+- Every alert message ends with "Do not enter. Follow your supervisor and use a certified gas detector." The system never says a manhole is safe.
+- Alert limits are fixed numbers set by the team in a config file. They are never learned or changed automatically.
+
+## 4. API endpoints (all under `/api/v1`)
+
+| Method | Path | Used by | What it does |
+|---|---|---|---|
+| POST | `/readings` | simulator, later firmware | Send one reading |
+| POST | `/sim/scenario` | team (demo) | Start a simulator scenario: normal, blockage, gas rise, rain surge |
+| GET | `/manholes` | dashboard, app | List manholes with latest reading, status, SHI |
+| GET | `/manholes/{id}` | dashboard, app | One manhole profile |
+| GET | `/manholes/{id}/readings?from=&to=` | dashboard | History for charts |
+| GET | `/manholes/{id}/water-level?from=&to=` | DRP/SHI module | Water level series (cm) for DRP calculation |
+| POST | `/manholes/{id}/scores` | DRP/SHI module | Store latest DRP result and SHI score |
+| GET | `/manholes/{id}/scores` | dashboard, app | Latest DRP and SHI |
+| GET | `/alerts?status=open` | dashboard, app | Current alerts |
+| POST | `/alerts/{id}/ack` | dashboard, app | Body `{by: worker_id or user_id}`. Acknowledge an alert (logged) |
+| GET | `/network/first-change` | dashboard | Which manhole changed first in a recent event |
+| GET | `/methane/hotspots` | dashboard | Ranking by MQ-4 trend (indicative only) |
+| GET | `/methane/events` | dashboard | Methane event log |
+| GET | `/compare?manhole_id=&before=&after=` | dashboard | Before/after comparison around a cleaning |
+| GET | `/workers/{id}` | app | `{id, name, phone, lang: "en/hi/mr", supervisor_phone}` |
+| POST | `/workers/{id}/push-token` | app | `{push_token, provider: "fcm"}` (optional for demo). Backend pushes warning/danger alerts for the worker's assigned manholes via FCM; demo app mainly polls every 5 s with local notifications; SMS as fallback |
+| GET | `/tasks?worker_id=` | app, dashboard | `[{id: "TK-0001", manhole_id, type: cleaning/device_maintenance/inspection, title_key, status: assigned/accepted/checked_in/done, due_at, assigned_by, note}]` |
+| POST | `/tasks` | dashboard | Supervisor creates and assigns a task |
+| POST | `/tasks/{id}/accept`, `/tasks/{id}/done` | app | Change task status (logged) |
+| POST | `/checkins` | app | `{worker_id, manhole_id, task_id or null, ts, lat, lon}`. QR on each manhole holds `SAFESEWER:MH-PN-001`. Records arrival only, never means entry is allowed |
+| POST | `/emergency` | app | `{worker_id, manhole_id or null, ts, lat, lon}`; backend SMSes supervisor and shows it on dashboard. App also offers direct call/SMS as offline fallback |
+| GET | `/devices` | dashboard | Battery, signal, last seen, sensor health |
+| GET | `/audit` | dashboard | Audit trail |
+| GET | `/export.csv`, `/report.pdf` | dashboard | Export |
+| GET | `/suggestions?manhole_id=` | dashboard | Rule-based maintenance suggestions |
+
+Live updates: dashboard and app poll every 5 s for the demo (simple and reliable). Websocket is optional later.
+
+## 5. Open questions
+1. SMS: GSM module on a box, or an SMS service from the server (e.g. Fast2SMS/MSG91/Twilio)?
+2. Reuse the earlier FastAPI + Supabase code? If yes, please share it.
+3. Manhole depth (simulator assumes 150 cm until told) for MH-PN-001/002 (needed to turn distance into water level).

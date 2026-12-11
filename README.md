@@ -1,0 +1,62 @@
+# SafeSewer backend (FastAPI)
+
+The shared API for the SafeSewer website, the cleaner app and the DRP/SHI module.
+It follows the data contract in the project folder (`contracts/data-contract-v0.1.md`, currently at v0.2).
+
+**Status:** this is a demo prototype. Both nodes are **simulated** right now, and every simulated reading,
+alert and report is flagged `simulated: true`. Nothing has been tested with real hardware yet.
+
+## Safety rules built into the code
+- MQ-136, MQ-7 and MQ-4 values are raw ESP32 ADC counts (0 to 4095). They show trends, **not ppm**.
+- Alarm limits are fixed numbers in `app/config.py`. They are never learned or changed automatically.
+- The API never says that a manhole is safe. Every alert carries: "Do not enter. Follow your supervisor and use a certified gas detector."
+- A check-in only records arrival. It is not permission to enter.
+
+## Run locally
+```bash
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+Open http://localhost:8000/docs for the interactive API page.
+
+SQLite is used by default. For Supabase, set `DATABASE_URL` to its Postgres connection string.
+
+## Demo scenarios (simulator)
+```bash
+curl -X POST localhost:8000/api/v1/sim/scenario -H "content-type: application/json" \
+     -d '{"scenario":"blockage","manhole_id":"MH-PN-002"}'
+```
+The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short video, set `STAGNANT_WINDOW_MIN=2` in `.env` so that "not draining" alerts appear within minutes.
+
+## Main endpoints (all under `/api/v1`)
+| Area | Endpoints |
+|---|---|
+| Readings | `POST /readings` (header `X-Device-Key`) |
+| Manholes | `GET /manholes`, `GET /manholes/{id}`, `GET /manholes/{id}/readings` |
+| DRP/SHI | `GET /manholes/{id}/water-level` (14 days by default; null = failed reading), `POST`/`GET /manholes/{id}/scores` (stored and returned as-is) |
+| Alerts | `GET /alerts?status=open`, `POST /alerts/{id}/ack` `{by}` |
+| App | `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies` |
+| Analysis | `GET /network/first-change`, `GET /methane/hotspots`, `GET /methane/events`, `GET /compare`, `GET /suggestions` |
+| Admin | `GET /devices`, `GET /audit`, `GET /deliveries`, `GET /export.csv`, `GET /report.pdf` |
+| Demo | `POST /sim/scenario`, `GET /sim/status` |
+
+## Alert rules (fixed)
+| Type | Rule |
+|---|---|
+| gas_rise | Any MQ reading rises 300 ADC counts above that manhole's baseline (warning) or 700 (danger). Baseline = median of the first 10 warm readings. |
+| water_rise | Water at 60% of the manhole depth (warning) or 80% (danger) |
+| water_stagnant | Water at 40% depth or more, and it changed less than 2 cm over the stagnant window |
+| gas_and_stagnant | gas_rise and water_stagnant at the same time (danger) |
+| device_offline | No reading for 120 s |
+| low_battery | Below 3.5 V (info) |
+
+## SMS
+`SMS_PROVIDER=console` only logs each message and records it in `/deliveries`, so nothing is sent.
+`fast2sms` is wired up as one option. Pick the final provider before the demo.
+
+## Tests
+```bash
+pytest -q
+```

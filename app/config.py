@@ -1,0 +1,51 @@
+"""Settings and FIXED alarm limits.
+
+Alarm limits are set by the team here and are never learned or changed by the
+software. MQ values are raw ESP32 ADC counts (0-4095), not ppm. They show
+trends only. A real deployment needs calibrated, certified gas detectors.
+"""
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "sqlite:///./safesewer.db"
+    sim_enabled: bool = True
+    sim_interval_s: float = 5.0
+    device_keys: str = "SS-PN-001:dev-key-001,SS-PN-002:dev-key-002"
+    sms_provider: str = "console"
+    fast2sms_api_key: str = ""
+    supervisor_phone: str = "+910000000000"
+    offline_after_s: int = 120
+    # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
+    stagnant_window_min: float = 20
+
+    def device_key_map(self) -> dict[str, str]:
+        out = {}
+        for pair in self.device_keys.split(","):
+            if ":" in pair:
+                d, k = pair.split(":", 1)
+                out[d.strip()] = k.strip()
+        return out
+
+
+settings = Settings()
+
+# ---- Fixed demo alarm limits (raw ADC rise above that sensor's baseline) ----
+# Baseline = median of the first warm readings for that manhole.
+GAS_RISE_LIMITS = {
+    #        warning, danger   (ADC counts above baseline)
+    "mq136": (300, 700),   # H2S-sensitive
+    "mq7": (300, 700),     # CO-sensitive
+    "mq4": (300, 700),     # methane-sensitive
+}
+# Water level as a fraction of manhole depth
+WATER_LIMITS = (0.60, 0.80)          # warning, danger
+STAGNANT_MIN_LEVEL_FRAC = 0.40       # only "stagnant" if water is at least this high
+STAGNANT_MAX_CHANGE_CM = 2.0         # level changed less than this = not draining
+LOW_BATTERY_V = 3.5
+METHANE_EVENT_RISE = GAS_RISE_LIMITS["mq4"][0]
+BASELINE_READINGS = 10
+
+SAFETY_FOOTER = ("Do not enter. Follow your supervisor and use a certified gas detector.")

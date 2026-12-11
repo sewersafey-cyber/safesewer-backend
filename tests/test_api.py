@@ -1,0 +1,70 @@
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+os.environ["DATABASE_URL"] = "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db")
+os.environ["SIM_ENABLED"] = "false"
+os.environ["STAGNANT_WINDOW_MIN"] = "2"
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app.main import app  # noqa: E402
+
+KEY = {"X-Device-Key": "dev-key-001"}
+T0 = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+
+
+def reading(seq, minutes, mq136=600, mq4=900, dist=125.0, warm=True, dev="SS-PN-001"):
+    return {"device_id": dev, "seq": seq, "ts": (T0 + timedelta(minutes=minutes)).isoformat(),
+            "gas_raw": {"mq136": mq136, "mq7": 480, "mq4": mq4}, "gas_warm": warm,
+            "water_distance_cm": dist, "battery_v": 4.0}
+
+
+def test_flow():
+    with TestClient(app) as c:
+        assert c.post("/api/v1/readings", json=reading(1, 0)).status_code == 401
+        for i in range(1, 11):  # baseline
+            assert c.post("/api/v1/readings", json=reading(i, i * 0.5), headers=KEY).status_code == 200
+        # duplicate seq is ignored
+        assert c.post("/api/v1/readings", json=reading(10, 5), headers=KEY).json()["duplicate"] is True
+
+        # gas rise of +800 -> danger
+        r = c.post("/api/v1/readings", json=reading(11, 6, mq136=1400), headers=KEY).json()
+        types = {(a["type"], a["level"]) for a in r["alerts"]}
+        assert ("gas_rise", "danger") in types
+
+        # water high (distance 25 cm of 150 -> level 125 = 83%) and flat for > 2 min -> stagnant + combined
+        for i, m in enumerate(range(7, 12)):
+            c.post("/api/v1/readings", json=reading(12 + i, m, mq136=1400, dist=25.0), headers=KEY)
+        open_types = {a["type"] for a in c.get("/api/v1/alerts?status=open").json()}
+        assert {"gas_rise", "water_rise", "water_stagnant", "gas_and_stagnant"} <= open_types
+
+        a = c.get("/api/v1/alerts?status=open").json()[0]
+        assert a["message_key"].startswith("alert.") and "Do not enter" in a["safety"]
+        acked = c.post(f"/api/v1/alerts/{a['id']}/ack", json={"by": "W-001"}).json()
+        assert acked["status"] == "acknowledged"
+
+        wl = c.get("/api/v1/manholes/MH-PN-001/water-level",
+                   params={"from": T0.isoformat(), "to": (T0 + timedelta(hours=1)).isoformat()}).json()
+        assert wl["points"][-1]["level_cm"] == 125.0
+
+        assert c.post("/api/v1/manholes/MH-PN-001/scores", json={"drp": {"x": 1}, "shi": 70}).status_code == 200
+        assert c.get("/api/v1/manholes/MH-PN-001/scores").json()["shi"] == 70
+
+        assert c.get("/api/v1/tasks?worker_id=W-001").json()[0]["id"] == "TK-0001"
+        assert c.post("/api/v1/tasks/TK-0001/accept").json()["status"] == "accepted"
+        ci = c.post("/api/v1/checkins", json={"worker_id": "W-001", "manhole_id": "MH-PN-001",
+                                              "task_id": "TK-0001"}).json()
+        assert "not permission to enter" in ci["note"]
+        assert c.post("/api/v1/emergency", json={"worker_id": "W-001"}).json()["sms_status"] == "logged_only"
+
+        assert c.get("/api/v1/methane/events").json()["events"] == []
+        assert c.get("/api/v1/suggestions", params={"manhole_id": "MH-PN-001"}).json()["suggestions"]
+        assert c.get("/api/v1/devices").json()[0]["id"] == "SS-PN-001"
+        assert len(c.get("/api/v1/audit").json()) >= 4
+        assert c.get("/api/v1/export.csv", params={"hours": 100000}).text.count("\n") > 10
+        assert c.get("/api/v1/report.pdf").content[:4] == b"%PDF"
+        cmp_ = c.get("/api/v1/compare", params={"manhole_id": "MH-PN-001",
+                                                "at": (T0 + timedelta(minutes=6)).isoformat()}).json()
+        assert cmp_["before"]["readings"] > 0 and cmp_["after"]["readings"] > 0
+        assert len(c.get("/api/v1/manholes").json()) == 2
