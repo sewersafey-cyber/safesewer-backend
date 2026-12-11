@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 os.environ.setdefault("DATABASE_URL", "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db"))
 os.environ["SIM_ENABLED"] = "false"
 os.environ["STAGNANT_WINDOW_MIN"] = "2"
+os.environ["ADMIN_PASSWORD"] = "test-admin-pw"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -12,6 +13,12 @@ from app.main import app  # noqa: E402
 
 KEY = {"X-Device-Key": "dev-key-001"}
 T0 = datetime(2030, 1, 1, 10, 0, tzinfo=timezone.utc)  # after the backfilled history
+
+
+def admin_login(c):
+    r = c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "test-admin-pw"})
+    assert r.status_code == 200, r.text
+    c.headers["Authorization"] = f"Bearer {r.json()['token']}"
 
 
 def reading(seq, minutes, mq136=600, mq4=900, dist=125.0, warm=True, dev="SS-PN-001"):
@@ -25,6 +32,7 @@ def test_history_and_scores():
     from app.db import SessionLocal
     from app.scoring import score_all
     with TestClient(app) as c:
+        admin_login(c)
         with SessionLocal() as db:
             n = backfill(db, 3)
             assert n > 4 * 3 * 2800
@@ -39,6 +47,9 @@ def test_history_and_scores():
 
 def test_flow():
     with TestClient(app) as c:
+        assert c.get("/api/v1/manholes").status_code == 401
+        assert c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "nope"}).status_code == 401
+        admin_login(c)
         assert c.post("/api/v1/readings", json=reading(1, 0)).status_code == 401
         for i in range(1, 11):  # baseline
             assert c.post("/api/v1/readings", json=reading(i, i * 0.5), headers=KEY).status_code == 200
@@ -58,8 +69,8 @@ def test_flow():
 
         a = c.get("/api/v1/alerts?status=open").json()[0]
         assert a["message_key"].startswith("alert.") and "Do not enter" in a["safety"]
-        acked = c.post(f"/api/v1/alerts/{a['id']}/ack", json={"by": "W-001"}).json()
-        assert acked["status"] == "acknowledged"
+        acked = c.post(f"/api/v1/alerts/{a['id']}/ack", json={"by": "someone-else"}).json()
+        assert acked["status"] == "acknowledged" and acked["acknowledged_by"] == "U-001"
         # acknowledging never clears the manhole status; only the condition clearing does
         assert c.get("/api/v1/manholes/MH-PN-001").json()["status"] == "danger"
         assert [x["id"] for x in c.get("/api/v1/alerts?status=acknowledged").json()] == [a["id"]]
@@ -98,9 +109,23 @@ def test_flow():
         assert c.post("/api/v1/auth/login", json={"phone": "9876543210", "pin": "0000"}).status_code == 401
         lg = c.post("/api/v1/auth/login", json={"phone": "98765 43210", "pin": "1234"}).json()
         assert lg["worker"]["id"] == "W-001"
-        me = c.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {lg['token']}"}).json()
-        assert me["id"] == "W-001"
+        W = {"Authorization": f"Bearer {lg['token']}"}
+        assert c.get("/api/v1/auth/me", headers=W).json()["id"] == "W-001"
+        assert c.get("/api/v1/auth/me").json()["user"]["role"] == "admin"
         assert c.get("/api/v1/auth/me", headers={"Authorization": "Bearer x.y"}).status_code == 401
+        # worker permissions
+        assert c.get("/api/v1/audit", headers=W).status_code == 403
+        assert c.post("/api/v1/tasks", headers=W, json={"manhole_id": "MH-PN-001", "worker_id": "W-001",
+                                                        "type": "cleaning"}).status_code == 403
+        assert c.get("/api/v1/workers/W-002", headers=W).status_code == 403
+        assert all(t["worker_id"] == "W-001" for t in c.get("/api/v1/tasks?worker_id=X", headers=W).json())
+        mw = c.get("/api/v1/manholes", headers=W).json()
+        assert len(mw) == 4 and all(m["scores"] is None and m["shi_score"] is None for m in mw)
+        # W-001 is assigned only MH-PN-002 (TK-0001); alert on MH-PN-001 cannot be acked by the worker
+        a1 = c.get("/api/v1/alerts?status=open&manhole_id=MH-PN-001", headers=W).json()[0]
+        assert c.post(f"/api/v1/alerts/{a1['id']}/ack", headers=W, json={}).status_code == 403
+        audit_rows = c.get("/api/v1/audit").json()
+        assert any(r["actor"] == "U-001" and r["action"] == "alert_ack" for r in audit_rows)
         assert c.post("/api/v1/emergencies/1/resolve").json()["status"] == "resolved"
         assert c.get("/api/v1/tasks", params={"manhole_id": "MH-PN-002"}).json()[0]["id"] == "TK-0001"
         assert c.post("/api/v1/audit", json={"action": "export_pdf", "detail": {"action": "x"}}).json()["ok"]

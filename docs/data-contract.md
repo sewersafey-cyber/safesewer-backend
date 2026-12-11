@@ -11,6 +11,7 @@ v0.3 (11 Dec):
 - `GET /network/first-change` returns `{event_window, first, order:[{manhole_id, first_change_at, metric, delta, unit}], links:[{from,to}], note}`.
 - New: `GET /workers`, `POST /emergencies/{id}/resolve`, `GET /tasks?manhole_id=`, `POST /audit {action,target,detail}`, `GET /config/limits`.
 - 14 days of simulated history are seeded on startup, and DRP/SHI runs inside the backend every 300 s.
+- AUTH (v0.4, 12 Dec): every endpoint needs `Authorization: Bearer <token>`, except /health, the logins, GET /config/limits, and POST /readings (X-Device-Key). No/bad token = 401, wrong role = 403. Admin login: `POST /auth/admin/login {username, password}` returns `{token, user:{id,name,username,role:"admin"|"supervisor"}}`. GET /auth/me returns the worker object for a worker token, or `{user}` for a staff token. Workers: all manhole statuses (no scores), their own profile and tasks, accept/done their own tasks, checkins, emergency, and ack only for manholes where they have an open task. Everything else is staff only. Audit actor = the token user.
 - Worker login: `POST /auth/login {phone, pin}` returns `{token, worker:{id,name,phone,lang,supervisor_phone}}`, or 401 if wrong. `GET /auth/me` with `Authorization: Bearer <token>`. PINs are stored hashed (PBKDF2). Demo: W-001, 9876543210 / 1234. For the demo, the other endpoints do not require the token yet.
 
 v0.2: added workers, tasks, QR check-in, emergency and push (for the cleaner app).

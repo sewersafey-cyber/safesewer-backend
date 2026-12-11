@@ -27,6 +27,11 @@ class Settings(BaseSettings):
     # Signs login tokens. Set a long random value in .env; if empty, a new one is made at each start.
     app_secret: str = ""
     token_hours: int = 24 * 7
+    # Website admin login. If ADMIN_PASSWORD is empty, a random one is made and printed in the log once.
+    admin_username: str = "admin"
+    admin_password: str = ""
+    # Optional key for the external DRP/SHI runner (header X-Service-Key)
+    service_key: str = ""
     # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
     stagnant_window_min: float = 20
     # Days of SIMULATED history to backfill on an empty database (0 = off)

@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import csv
 import io
 import logging
@@ -18,7 +19,7 @@ from .analytics import iso
 from .config import SAFETY_FOOTER, settings
 from .db import Base, SessionLocal, engine, get_db
 from .ingest import IngestError, ReadingIn, ingest
-from .models import (Alert, AlertDelivery, AuditLog, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading,
+from .models import (StaffUser, Alert, AlertDelivery, AuditLog, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading,
                      Score, Task, Worker, utcnow)
 from .notify import send_sms
 from .seed import seed
@@ -66,11 +67,33 @@ def _add_missing_columns():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE workers ADD COLUMN pin_hash VARCHAR(200)"))
     with SessionLocal() as db:
+        _ensure_admin(db)
         w = db.get(Worker, "W-001")
         if w and not w.pin_hash:
             from .auth import hash_pin
             w.phone, w.pin_hash = "+919876543210", hash_pin("1234")
             db.commit()
+
+
+def _ensure_admin(db: Session) -> None:
+    """Create the first admin from ADMIN_USERNAME / ADMIN_PASSWORD (or a random password, printed once)."""
+    import secrets as _s
+
+    from .auth import check_password, hash_password
+    if db.scalar(select(StaffUser).limit(1)) is not None:
+        u = db.scalar(select(StaffUser).where(StaffUser.username == settings.admin_username.lower()))
+        if u and settings.admin_password and not check_password(settings.admin_password, u.password_hash):
+            u.password_hash = hash_password(settings.admin_password)  # env password changed
+            db.commit()
+        return
+    pw = settings.admin_password or _s.token_urlsafe(9)
+    db.add(StaffUser(id="U-001", username=settings.admin_username.lower(), name="Admin", role="admin",
+                     password_hash=hash_password(pw)))
+    db.commit()
+    if not settings.admin_password:
+        logging.getLogger("safesewer.auth").warning(
+            "Created admin '%s' with random password: %s  (set ADMIN_PASSWORD to choose your own)",
+            settings.admin_username, pw)
 
 
 @asynccontextmanager
@@ -92,6 +115,45 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SafeSewer API", version="0.2.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 api = APIRouter(prefix="/api/v1")
+
+
+# ---------------- auth ----------------
+class Principal(BaseModel):
+    id: str
+    role: str  # admin / supervisor / worker / service
+
+    @property
+    def is_staff(self) -> bool:
+        return self.role in ("admin", "supervisor", "service")
+
+
+def current(authorization: str | None = Header(None)) -> Principal:
+    """401 if no/invalid token."""
+    from .auth import read_role_token
+    tok = (authorization or "").removeprefix("Bearer ").strip()
+    got = read_role_token(tok) if tok else None
+    if not got:
+        raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"})
+    return Principal(id=got[0], role=got[1])
+
+
+def staff(p: Principal = Depends(current)) -> Principal:
+    """403 unless admin/supervisor."""
+    if p.role not in ("admin", "supervisor"):
+        raise HTTPException(403, "admin or supervisor only")
+    return p
+
+
+def staff_or_service(authorization: str | None = Header(None),
+                     x_service_key: str | None = Header(None)) -> Principal:
+    """For the DRP/SHI module: staff token, or X-Service-Key when SERVICE_KEY is set."""
+    if settings.service_key and x_service_key and hmac.compare_digest(x_service_key, settings.service_key):
+        return Principal(id="drp_shi_module", role="service")
+    return staff(current(authorization))
+
+
+def assigned_manholes(db: Session, worker_id: str) -> set[str]:
+    return set(db.scalars(select(Task.manhole_id).where(Task.worker_id == worker_id, Task.status != "done")).all())
 
 
 def audit(db: Session, actor: str, action: str, target: str = "", **detail):
@@ -132,7 +194,7 @@ def _score(scores: dict | None, key: str) -> float | None:
     return part.get("score") if isinstance(part, dict) else None
 
 
-def manhole_out(db: Session, mh: Manhole) -> dict:
+def manhole_out(db: Session, mh: Manhole, for_worker: bool = False) -> dict:
     last = db.scalar(select(Reading).where(Reading.manhole_id == mh.id).order_by(Reading.ts.desc()).limit(1))
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == mh.id, Alert.status != "closed")).all()
     dev = db.scalar(select(Device).where(Device.manhole_id == mh.id))
@@ -144,7 +206,7 @@ def manhole_out(db: Session, mh: Manhole) -> dict:
         status = "danger"
     elif any(a.level == "warning" for a in open_alerts) and status != "offline":
         status = "warning"
-    scores = latest_score(db, mh.id)
+    scores = None if for_worker else latest_score(db, mh.id)
     upstream = db.scalars(select(Manhole.id).where(Manhole.downstream_id == mh.id)).all()
     return {"id": mh.id, "name": mh.name, "area": mh.area, "lat": mh.lat, "lon": mh.lon, "depth_cm": mh.depth_cm,
             "upstream": list(upstream), "downstream": [mh.downstream_id] if mh.downstream_id else [],
@@ -178,19 +240,20 @@ def post_reading(p: ReadingIn, db: Session = Depends(get_db), x_device_key: str 
 
 # ---------- manholes ----------
 @api.get("/manholes")
-def list_manholes(db: Session = Depends(get_db)):
-    return [manhole_out(db, m) for m in db.scalars(select(Manhole).order_by(Manhole.id)).all()]
+def list_manholes(db: Session = Depends(get_db), user: Principal = Depends(current)):
+    # Workers see every manhole's alert status (safety info), but never SHI/DRP scores.
+    return [manhole_out(db, m, for_worker=not user.is_staff) for m in db.scalars(select(Manhole).order_by(Manhole.id)).all()]
 
 
 @api.get("/manholes/{mh_id}")
-def get_manhole(mh_id: str, db: Session = Depends(get_db)):
-    return manhole_out(db, get_mh(db, mh_id))
+def get_manhole(mh_id: str, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    return manhole_out(db, get_mh(db, mh_id), for_worker=not user.is_staff)
 
 
 @api.get("/manholes/{mh_id}/readings")
 def manhole_readings(mh_id: str, start: datetime | None = Query(None, alias="from"),
                      end: datetime | None = Query(None, alias="to"), limit: int = 2000,
-                     db: Session = Depends(get_db)):
+                     db: Session = Depends(get_db), user: Principal = Depends(staff)):
     get_mh(db, mh_id)
     end_ = to_naive_utc(end) or utcnow()
     start_ = to_naive_utc(start) or end_ - timedelta(hours=1)
@@ -202,7 +265,7 @@ def manhole_readings(mh_id: str, start: datetime | None = Query(None, alias="fro
 
 @api.get("/manholes/{mh_id}/water-level")
 def water_level(mh_id: str, start: datetime | None = Query(None, alias="from"),
-                end: datetime | None = Query(None, alias="to"), db: Session = Depends(get_db)):
+                end: datetime | None = Query(None, alias="to"), db: Session = Depends(get_db), user: Principal = Depends(staff_or_service)):
     """For the DRP/SHI module. Failed readings are kept as null (gaps matter)."""
     mh = get_mh(db, mh_id)
     end_ = to_naive_utc(end) or utcnow()
@@ -215,16 +278,16 @@ def water_level(mh_id: str, start: datetime | None = Query(None, alias="from"),
 
 
 @api.post("/manholes/{mh_id}/scores")
-def post_scores(mh_id: str, payload: dict = Body(...), db: Session = Depends(get_db)):
+def post_scores(mh_id: str, payload: dict = Body(...), db: Session = Depends(get_db), user: Principal = Depends(staff_or_service)):
     get_mh(db, mh_id)
     db.add(Score(manhole_id=mh_id, payload=payload))
-    audit(db, "drp_shi_module", "scores_posted", mh_id)
+    audit(db, user.id, "scores_posted", mh_id)
     db.commit()
     return {"ok": True}
 
 
 @api.get("/manholes/{mh_id}/scores")
-def get_scores(mh_id: str, db: Session = Depends(get_db)):
+def get_scores(mh_id: str, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     get_mh(db, mh_id)
     s = latest_score(db, mh_id)
     if s is None:
@@ -235,7 +298,7 @@ def get_scores(mh_id: str, db: Session = Depends(get_db)):
 # ---------- alerts ----------
 @api.get("/alerts")
 def list_alerts(status: str | None = None, manhole_id: str | None = None, limit: int = 200,
-                db: Session = Depends(get_db)):
+                db: Session = Depends(get_db), user: Principal = Depends(current)):
     q = select(Alert).order_by(Alert.pk.desc()).limit(limit)
     if status == "open":
         q = q.where(Alert.status != "closed")  # open + acknowledged but not cleared
@@ -247,7 +310,7 @@ def list_alerts(status: str | None = None, manhole_id: str | None = None, limit:
 
 
 class AckIn(BaseModel):
-    by: str
+    by: str | None = None  # ignored: the audit log uses the logged-in user
 
 
 def parse_alert_id(alert_id: str) -> int:
@@ -258,13 +321,15 @@ def parse_alert_id(alert_id: str) -> int:
 
 
 @api.post("/alerts/{alert_id}/ack")
-def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db)):
+def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
     a = db.get(Alert, parse_alert_id(alert_id))
     if not a:
         raise HTTPException(404, "unknown alert")
+    if user.role == "worker" and a.manhole_id not in assigned_manholes(db, user.id):
+        raise HTTPException(403, "you can only acknowledge alerts for your assigned manholes")
     if a.status == "open":
-        a.status, a.acknowledged_by, a.acknowledged_at = "acknowledged", body.by, utcnow()
-    audit(db, body.by, "alert_ack", alert_id)
+        a.status, a.acknowledged_by, a.acknowledged_at = "acknowledged", user.id, utcnow()
+    audit(db, user.id, "alert_ack", alert_id, role=user.role)
     db.commit()
     return alert_out(a)
 
@@ -286,28 +351,54 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     w = next((w for w in db.scalars(select(Worker)).all() if normalize_phone(w.phone) == phone), None)
     if not w or not check_pin(body.pin, w.pin_hash):
         raise HTTPException(401, "wrong phone or PIN")
-    audit(db, w.id, "login")
+    audit(db, w.id, "login", role="worker")
     db.commit()
     return {"token": make_token(w.id), "worker": worker_out(w)}
 
 
+class AdminLoginIn(BaseModel):
+    username: str
+    password: str
+
+
+def staff_out(u: StaffUser) -> dict:
+    return {"id": u.id, "name": u.name, "username": u.username, "role": u.role}
+
+
+@api.post("/auth/admin/login")
+def admin_login(body: AdminLoginIn, db: Session = Depends(get_db)):
+    from .auth import check_password, make_role_token
+    u = db.scalar(select(StaffUser).where(StaffUser.username == body.username.strip().lower()))
+    if not u or not check_password(body.password, u.password_hash):
+        raise HTTPException(401, "wrong username or password")
+    audit(db, u.id, "login", role=u.role)
+    db.commit()
+    return {"token": make_role_token(u.id, u.role), "user": staff_out(u)}
+
+
 @api.get("/auth/me")
-def me(authorization: str | None = Header(None), db: Session = Depends(get_db)):
-    from .auth import read_token
-    wid = read_token((authorization or "").removeprefix("Bearer ").strip())
-    w = db.get(Worker, wid) if wid else None
-    if not w:
+def me(user: Principal = Depends(current), db: Session = Depends(get_db)):
+    """Worker token -> worker object (as before). Staff token -> {user}."""
+    if user.role == "worker":
+        w = db.get(Worker, user.id)
+        if not w:
+            raise HTTPException(401, "not logged in")
+        return worker_out(w)
+    u = db.get(StaffUser, user.id)
+    if not u:
         raise HTTPException(401, "not logged in")
-    return worker_out(w)
+    return {"user": staff_out(u)}
 
 
 @api.get("/workers")
-def list_workers(db: Session = Depends(get_db)):
+def list_workers(db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return [worker_out(w) for w in db.scalars(select(Worker).order_by(Worker.id)).all()]
 
 
 @api.get("/workers/{worker_id}")
-def get_worker(worker_id: str, db: Session = Depends(get_db)):
+def get_worker(worker_id: str, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    if not user.is_staff and user.id != worker_id:
+        raise HTTPException(403, "workers can only see themselves")
     w = db.get(Worker, worker_id)
     if not w:
         raise HTTPException(404, "unknown worker")
@@ -320,7 +411,9 @@ class PushIn(BaseModel):
 
 
 @api.post("/workers/{worker_id}/push-token")
-def push_token(worker_id: str, body: PushIn, db: Session = Depends(get_db)):
+def push_token(worker_id: str, body: PushIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    if user.id != worker_id and not user.is_staff:
+        raise HTTPException(403, "workers can only set their own push token")
     w = db.get(Worker, worker_id)
     if not w:
         raise HTTPException(404, "unknown worker")
@@ -336,8 +429,10 @@ def task_out(t: Task) -> dict:
 
 
 @api.get("/tasks")
-def list_tasks(worker_id: str | None = None, manhole_id: str | None = None, db: Session = Depends(get_db)):
+def list_tasks(worker_id: str | None = None, manhole_id: str | None = None, db: Session = Depends(get_db), user: Principal = Depends(current)):
     q = select(Task).order_by(Task.created_at.desc())
+    if not user.is_staff:
+        worker_id = user.id  # workers only ever see their own tasks
     if worker_id:
         q = q.where(Task.worker_id == worker_id)
     if manhole_id:
@@ -356,7 +451,7 @@ class TaskIn(BaseModel):
 
 
 @api.post("/tasks")
-def create_task(body: TaskIn, db: Session = Depends(get_db)):
+def create_task(body: TaskIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     get_mh(db, body.manhole_id)
     if not db.get(Worker, body.worker_id):
         raise HTTPException(404, "unknown worker")
@@ -366,31 +461,34 @@ def create_task(body: TaskIn, db: Session = Depends(get_db)):
              title_key=body.title_key or f"task.{body.type}", due_at=to_naive_utc(body.due_at),
              assigned_by=body.assigned_by, note=body.note)
     db.add(t)
-    audit(db, body.assigned_by, "task_created", t.id, worker_id=body.worker_id, manhole_id=body.manhole_id)
+    t.assigned_by = user.id
+    audit(db, user.id, "task_created", t.id, worker_id=body.worker_id, manhole_id=body.manhole_id)
     db.commit()
     return task_out(t)
 
 
-def _task_status(db: Session, task_id: str, status: str) -> dict:
+def _task_status(db: Session, task_id: str, status: str, user: Principal) -> dict:
     t = db.get(Task, task_id)
     if not t:
         raise HTTPException(404, "unknown task")
+    if not user.is_staff and t.worker_id != user.id:
+        raise HTTPException(403, "not your task")
     t.status = status
     if status == "done":
         t.done_at = utcnow()
-    audit(db, t.worker_id, f"task_{status}", task_id)
+    audit(db, user.id, f"task_{status}", task_id)
     db.commit()
     return task_out(t)
 
 
 @api.post("/tasks/{task_id}/accept")
-def accept_task(task_id: str, db: Session = Depends(get_db)):
-    return _task_status(db, task_id, "accepted")
+def accept_task(task_id: str, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    return _task_status(db, task_id, "accepted", user)
 
 
 @api.post("/tasks/{task_id}/done")
-def done_task(task_id: str, db: Session = Depends(get_db)):
-    return _task_status(db, task_id, "done")
+def done_task(task_id: str, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    return _task_status(db, task_id, "done", user)
 
 
 class CheckinIn(BaseModel):
@@ -403,14 +501,16 @@ class CheckinIn(BaseModel):
 
 
 @api.post("/checkins")
-def checkin(body: CheckinIn, db: Session = Depends(get_db)):
+def checkin(body: CheckinIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
     get_mh(db, body.manhole_id)
+    if not user.is_staff:
+        body.worker_id = user.id
     c = Checkin(worker_id=body.worker_id, manhole_id=body.manhole_id, task_id=body.task_id,
                 ts=to_naive_utc(body.ts) or utcnow(), lat=body.lat, lon=body.lon)
     db.add(c)
     if body.task_id and (t := db.get(Task, body.task_id)) and t.status in ("assigned", "accepted"):
         t.status = "checked_in"
-    audit(db, body.worker_id, "checkin", body.manhole_id, task_id=body.task_id)
+    audit(db, user.id, "checkin", body.manhole_id, task_id=body.task_id)
     db.commit()
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == body.manhole_id, Alert.status != "closed")).all()
     return {"ok": True, "open_alerts": [alert_out(a) for a in open_alerts],
@@ -426,7 +526,9 @@ class EmergencyIn(BaseModel):
 
 
 @api.post("/emergency")
-def emergency(body: EmergencyIn, db: Session = Depends(get_db)):
+def emergency(body: EmergencyIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    if not user.is_staff:
+        body.worker_id = user.id
     w = db.get(Worker, body.worker_id)
     if not w:
         raise HTTPException(404, "unknown worker")
@@ -446,7 +548,7 @@ def emergency_out(e: Emergency) -> dict:
 
 
 @api.get("/emergencies")
-def list_emergencies(status: str | None = None, db: Session = Depends(get_db)):
+def list_emergencies(status: str | None = None, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     q = select(Emergency).order_by(Emergency.id.desc()).limit(50)
     if status:
         q = q.where(Emergency.status == status)
@@ -460,29 +562,29 @@ class ResolveIn(BaseModel):
 
 @api.post("/emergencies/{emergency_id}/resolve")
 def resolve_emergency(emergency_id: int, body: ResolveIn = Body(default_factory=ResolveIn),
-                      db: Session = Depends(get_db)):
+                      db: Session = Depends(get_db), user: Principal = Depends(staff)):
     e = db.get(Emergency, emergency_id)
     if not e:
         raise HTTPException(404, "unknown emergency")
     e.status = "resolved"
-    audit(db, body.by, "emergency_resolved", str(e.id), note=body.note)
+    audit(db, user.id, "emergency_resolved", str(e.id), note=body.note)
     db.commit()
     return emergency_out(e)
 
 
 # ---------- network, methane, compare, suggestions ----------
 @api.get("/network/first-change")
-def first_change(window_min: int = 60, db: Session = Depends(get_db)):
+def first_change(window_min: int = 60, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return analytics.first_change(db, window_min)
 
 
 @api.get("/methane/hotspots")
-def hotspots(hours: int = 24, db: Session = Depends(get_db)):
+def hotspots(hours: int = 24, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return analytics.methane_hotspots(db, hours)
 
 
 @api.get("/methane/events")
-def methane_events(db: Session = Depends(get_db)):
+def methane_events(db: Session = Depends(get_db), user: Principal = Depends(staff)):
     rows = db.scalars(select(MethaneEvent).order_by(MethaneEvent.id.desc()).limit(200)).all()
     return {"note": "Raw MQ-4 trend events, not methane concentration.",
             "events": [{"id": e.id, "manhole_id": e.manhole_id, "started_at": iso(e.started_at),
@@ -501,7 +603,7 @@ def parse_interval(v: str) -> tuple[datetime, datetime]:
 
 @api.get("/compare")
 def compare(manhole_id: str, before: str | None = None, after: str | None = None, at: datetime | None = None,
-            window_h: float = 2, db: Session = Depends(get_db)):
+            window_h: float = 2, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     """Before/after comparison. Either before=FROM/TO&after=FROM/TO, or at= (default: the last finished
     task for that manhole) with window_h hours on each side."""
     mh = get_mh(db, manhole_id)
@@ -519,14 +621,14 @@ def compare(manhole_id: str, before: str | None = None, after: str | None = None
 
 
 @api.get("/suggestions")
-def suggestions(manhole_id: str, db: Session = Depends(get_db)):
+def suggestions(manhole_id: str, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     get_mh(db, manhole_id)
     return analytics.suggestions(db, manhole_id)
 
 
 # ---------- devices, audit, exports ----------
 @api.get("/devices")
-def devices(db: Session = Depends(get_db)):
+def devices(db: Session = Depends(get_db), user: Principal = Depends(staff)):
     now = utcnow()
     out = []
     for d in db.scalars(select(Device).order_by(Device.id)).all():
@@ -539,7 +641,7 @@ def devices(db: Session = Depends(get_db)):
 
 
 @api.get("/audit")
-def audit_list(limit: int = 200, db: Session = Depends(get_db)):
+def audit_list(limit: int = 200, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return [{"ts": iso(a.ts), "actor": a.actor, "action": a.action, "target": a.target, "detail": a.detail}
             for a in db.scalars(select(AuditLog).order_by(AuditLog.id.desc()).limit(limit)).all()]
 
@@ -552,8 +654,8 @@ class AuditIn(BaseModel):
 
 
 @api.post("/audit")
-def audit_post(body: AuditIn, db: Session = Depends(get_db)):
-    db.add(AuditLog(actor=body.actor, action=body.action, target=body.target, detail=body.detail))
+def audit_post(body: AuditIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    db.add(AuditLog(actor=user.id, action=body.action, target=body.target, detail=body.detail))
     db.commit()
     return {"ok": True}
 
@@ -574,23 +676,23 @@ class SmsTestIn(BaseModel):
 
 
 @api.post("/sms/test")
-def sms_test(body: SmsTestIn = Body(default_factory=SmsTestIn), db: Session = Depends(get_db)):
+def sms_test(body: SmsTestIn = Body(default_factory=SmsTestIn), db: Session = Depends(get_db), user: Principal = Depends(staff)):
     """Send one test SMS (default: supervisor phone). Check the result at GET /deliveries."""
     d = send_sms(db, body.to or settings.supervisor_phone, "SafeSewer test message. No action needed.")
-    audit(db, "dashboard", "sms_test", d.to)
+    audit(db, user.id, "sms_test", d.to)
     db.commit()
     return {"ok": True, "delivery_id": d.id, "status": d.status, "provider": settings.sms_provider}
 
 
 @api.get("/deliveries")
-def deliveries(limit: int = 100, db: Session = Depends(get_db)):
+def deliveries(limit: int = 100, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return [{"ts": iso(d.created_at), "channel": d.channel, "to": d.to, "body": d.body, "status": d.status,
              "error": d.error}
             for d in db.scalars(select(AlertDelivery).order_by(AlertDelivery.id.desc()).limit(limit)).all()]
 
 
 @api.get("/export.csv")
-def export_csv(manhole_id: str | None = None, hours: int = 24, db: Session = Depends(get_db)):
+def export_csv(manhole_id: str | None = None, hours: int = 24, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     q = select(Reading).where(Reading.ts >= utcnow() - timedelta(hours=hours)).order_by(Reading.ts)
     if manhole_id:
         q = q.where(Reading.manhole_id == manhole_id)
@@ -601,17 +703,17 @@ def export_csv(manhole_id: str | None = None, hours: int = 24, db: Session = Dep
     for r in db.scalars(q).all():
         w.writerow([iso(r.ts), r.manhole_id, r.device_id, r.simulated, r.mq136, r.mq7, r.mq4, r.gas_warm,
                     r.water_level_cm, r.temp_c, r.rh_pct, r.battery_v, r.rssi_dbm])
-    audit(db, "dashboard", "export_csv", manhole_id or "all", hours=hours)
+    audit(db, user.id, "export_csv", manhole_id or "all", hours=hours)
     db.commit()
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                              headers={"Content-Disposition": "attachment; filename=safesewer_readings.csv"})
 
 
 @api.get("/report.pdf")
-def report_pdf(db: Session = Depends(get_db)):
+def report_pdf(db: Session = Depends(get_db), user: Principal = Depends(staff)):
     from .report import build_pdf
     pdf = build_pdf(db, [manhole_out(db, m) for m in db.scalars(select(Manhole).order_by(Manhole.id)).all()])
-    audit(db, "dashboard", "export_pdf")
+    audit(db, user.id, "export_pdf")
     db.commit()
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": "attachment; filename=safesewer_report.pdf"})
@@ -624,17 +726,17 @@ class ScenarioIn(BaseModel):
 
 
 @api.post("/sim/scenario")
-def set_scenario(body: ScenarioIn, db: Session = Depends(get_db)):
+def set_scenario(body: ScenarioIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     if not settings.sim_enabled:
         raise HTTPException(400, "simulator is off (SIM_ENABLED=false)")
     sim.set_scenario(body.scenario, body.manhole_id)
-    audit(db, "demo", "sim_scenario", body.manhole_id or "", scenario=body.scenario)
+    audit(db, user.id, "sim_scenario", body.manhole_id or "", scenario=body.scenario)
     db.commit()
     return {"ok": True, "scenario": body.scenario, "manhole_id": sim.target, "simulated": True}
 
 
 @api.get("/sim/status")
-def sim_status():
+def sim_status(user: Principal = Depends(staff)):
     return {"enabled": settings.sim_enabled, "scenario": sim.scenario, "target": sim.target,
             "tick": sim.tick_in_scenario, "nodes": list(sim.nodes)}
 

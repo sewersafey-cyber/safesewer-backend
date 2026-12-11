@@ -110,6 +110,16 @@ class Worker(Base):
     push_provider: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
 
+class StaffUser(Base):
+    """Website users (admin / supervisor). Passwords stored as PBKDF2 hashes."""
+    __tablename__ = "staff_users"
+    id: Mapped[str] = mapped_column(String(20), primary_key=True)  # U-001
+    username: Mapped[str] = mapped_column(String(60), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    role: Mapped[str] = mapped_column(String(15))  # admin / supervisor
+    password_hash: Mapped[str] = mapped_column(String(200))
+
+
 class Task(Base):
     __tablename__ = "work_orders"
     id: Mapped[str] = mapped_column(String(20), primary_key=True)  # TK-0001

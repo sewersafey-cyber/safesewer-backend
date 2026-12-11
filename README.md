@@ -6,6 +6,15 @@ It follows the data contract in the project folder (`contracts/data-contract-v0.
 **Status:** this is a demo prototype. All 4 demo manholes (MH-PN-003 -> 001 -> 002 -> 004) are **simulated** right now, and every simulated reading,
 alert and report is flagged `simulated: true`. Nothing has been tested with real hardware yet.
 
+## Login and roles
+Every endpoint needs `Authorization: Bearer <token>`, except `/health`, the two login endpoints, `GET /config/limits`, and `POST /readings` (which uses `X-Device-Key`).
+- **Website (admin / supervisor):** `POST /api/v1/auth/admin/login {username, password}` returns `{token, user:{id,name,username,role}}`. The first admin comes from `ADMIN_USERNAME` / `ADMIN_PASSWORD`. If no password is set, a random one is printed once in the server log.
+- **Cleaner app (worker):** `POST /api/v1/auth/login {phone, pin}` returns `{token, worker}`. The demo worker is 9876543210 / 1234.
+- A missing or bad token gets **401**, and a logged-in user without the right role gets **403**.
+- **Workers can:** see every manhole's alert status (safety info, without SHI/DRP scores), see their own profile and tasks, accept or finish their own tasks, check in, press SOS, and acknowledge alerts only for manholes they have an open task at.
+- **Everything else is admin/supervisor only:** creating tasks, simulator control, emergencies list and resolve, audit, exports, devices, analytics, SMS test and reading history.
+- The audit log always records the logged-in user from the token, never a name sent in the request body.
+
 ## Safety rules built into the code
 - MQ-136, MQ-7 and MQ-4 values are raw ESP32 ADC counts (0 to 4095). They show trends, **not ppm**.
 - Alarm limits are fixed numbers in `app/config.py`. They are never learned or changed automatically.
