@@ -1,4 +1,16 @@
-# SafeSewer data contract v0.2 (DRAFT, not agreed yet)
+# SafeSewer data contract v0.3 (DRAFT, not agreed yet)
+
+Live code: https://github.com/sewersafey-cyber/safesewer-backend (interactive docs at `/docs` when running).
+
+v0.3 (11 Dec):
+- 4 demo manholes: MH-PN-003 -> 001 -> 002 -> 004, all simulated.
+- `GET /manholes` items now carry `area`, `upstream[]`, `downstream[]`, `status` (no_alert/warning/danger/offline), `last_seen`, `shi_score`, `drp_score` and the full `scores`.
+- `GET /manholes/{id}/readings` returns `{manhole_id, simulated, readings:[...]}`.
+- Alerts also have `sensor` and `condition_cleared_at`. `GET /alerts` accepts `manhole_id=`.
+- `GET /compare?manhole_id=&before=FROM/TO&after=FROM/TO` returns water avg/peak, minutes above warning, recovery events/avg/not achieved, and MQ averages.
+- `GET /network/first-change` returns `{event_window, first, order:[{manhole_id, first_change_at, metric, delta, unit}], links:[{from,to}], note}`.
+- New: `GET /workers`, `POST /emergencies/{id}/resolve`, `GET /tasks?manhole_id=`, `POST /audit {action,target,detail}`, `GET /config/limits`.
+- 14 days of simulated history are seeded on startup, and DRP/SHI runs inside the backend every 60 s.
 
 v0.2: added workers, tasks, QR check-in, emergency and push (for the cleaner app).
 
