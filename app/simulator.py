@@ -30,7 +30,7 @@ class NodeState:
         self.seq, self.upstream, self.ticks = seq, upstream, 0
         self.level = NORMAL_LEVEL
         self.gas_extra = {"mq136": 0.0, "mq7": 0.0, "mq4": 0.0}
-        self.battery = 4.1
+        self.battery = 8.2  # 2S pack
 
 
 class Simulator:
@@ -80,7 +80,7 @@ class Simulator:
         for g in n.gas_extra:
             gd = gas_goal[g] - n.gas_extra[g]
             n.gas_extra[g] += max(-60, min(60, gd))
-        n.battery = max(3.3, n.battery - 0.0005)
+        n.battery = max(6.6, n.battery - 0.001)
 
     def make_reading(self, n: NodeState) -> ReadingIn:
         n.seq += 1
@@ -97,7 +97,10 @@ class Simulator:
 
     def tick(self) -> None:
         with SessionLocal() as db:
+            real = {d.manhole_id for d in db.query(Device).filter(Device.simulated.is_(False)).all()}
             for n in self.nodes.values():
+                if n.manhole_id in real:
+                    continue  # a real node reports here now
                 self._step_node(n)
                 try:
                     ingest(db, self.make_reading(n))

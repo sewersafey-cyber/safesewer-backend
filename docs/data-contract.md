@@ -11,6 +11,13 @@ v0.3 (11 Dec):
 - `GET /network/first-change` returns `{event_window, first, order:[{manhole_id, first_change_at, metric, delta, unit}], links:[{from,to}], note}`.
 - New: `GET /workers`, `POST /emergencies/{id}/resolve`, `GET /tasks?manhole_id=`, `POST /audit {action,target,detail}`, `GET /config/limits`.
 - 14 days of simulated history are seeded on startup, and DRP/SHI runs inside the backend every 300 s.
+- HARDWARE BASELINE (v0.5, 16 Dec): 2 nodes, no separate gateway. NODE_1 = SS-PN-001 at MH-PN-001 (LoRa 433 MHz, TX only, deep sleep). NODE_2 = SS-PN-002 at MH-PN-002 (receives LoRa, uploads both nodes over WiFi HTTPS). Readings arrive every 10 min, after the sensor rail has been on for about 50 s.
+  - NODE_2 uploads NODE_1's packet with **its own key** and adds `"relayed_by": "SS-PN-002"`, plus optional `lora_rssi_dbm` and `lora_snr_db`. Without relayed_by, a key only works for its own device.
+  - `POST /readings/batch {"readings":[...up to 20]}` sends both nodes in one HTTPS call. The reply is `{ok, results:[{device_id, seq, ok, duplicate, alerts} or {ok:false, error}]}`, and one bad item doesn't block the others.
+  - `battery_v` = 2S pack voltage (6.0 to 8.4 V). Low battery is below 6.8 V. Offline means no reading for 25 min. The not-draining window is 30 min.
+  - `seq` must survive deep sleep (keep it in RTC memory or NVS). The backend ignores a repeated seq and counts gaps as missed readings.
+  - `ts`: use GPS time if there's a fix, otherwise leave it out and the server uses arrival time. NODE_1's clock may drift.
+  - The first `simulated:false` reading from a device switches the simulator off for that manhole.
 - AUTH (v0.4, 12 Dec): every endpoint needs `Authorization: Bearer <token>`, except /health, the logins, GET /config/limits, and POST /readings (X-Device-Key). No/bad token = 401, wrong role = 403. Admin login: `POST /auth/admin/login {username, password}` returns `{token, user:{id,name,username,role:"admin"|"supervisor"}}`. GET /auth/me returns the worker object for a worker token, or `{user}` for a staff token. Workers: all manhole statuses (no scores), their own profile and tasks, accept/done their own tasks, checkins, emergency, and ack only for manholes where they have an open task. Everything else is staff only. Audit actor = the token user.
 - Worker login: `POST /auth/login {phone, pin}` returns `{token, worker:{id,name,phone,lang,supervisor_phone}}`, or 401 if wrong. `GET /auth/me` with `Authorization: Bearer <token>`. PINs are stored hashed (PBKDF2). Demo: W-001, 9876543210 / 1234. For the demo, the other endpoints do not require the token yet.
 

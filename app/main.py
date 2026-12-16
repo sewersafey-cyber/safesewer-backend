@@ -62,10 +62,17 @@ async def offline_watch():
 def _add_missing_columns():
     """Tiny migration for databases created before a column existed."""
     from sqlalchemy import inspect, text
-    cols = {c["name"] for c in inspect(engine).get_columns("workers")}
-    if "pin_hash" not in cols:
-        with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE workers ADD COLUMN pin_hash VARCHAR(200)"))
+    wanted = {
+        "workers": [("pin_hash", "VARCHAR(200)")],
+        "sensor_readings": [("relayed_by", "VARCHAR(20)"), ("lora_rssi_dbm", "INTEGER"), ("lora_snr_db", "FLOAT")],
+    }
+    insp = inspect(engine)
+    for table, cols in wanted.items():
+        have = {c["name"] for c in insp.get_columns(table)}
+        for name, typ in cols:
+            if name not in have:
+                with engine.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {typ}"))
     with SessionLocal() as db:
         _ensure_admin(db)
         w = db.get(Worker, "W-001")
@@ -225,12 +232,25 @@ def get_mh(db: Session, mh_id: str) -> Manhole:
 
 
 # ---------- readings ----------
+def _key_ok(device_id: str | None, given: str | None) -> bool:
+    key = settings.device_key_map().get(device_id or "")
+    return bool(key and given and hmac.compare_digest(key.encode(), given.encode()))
+
+
+def _check_device_key(p: ReadingIn, x_device_key: str | None) -> None:
+    """The device's own key, or (for LoRa relaying) the key of the gateway named in relayed_by.
+    A device with no configured key is always rejected (the simulator does not use this endpoint)."""
+    if _key_ok(p.device_id, x_device_key):
+        return
+    if p.relayed_by and p.relayed_by != p.device_id and _key_ok(p.relayed_by, x_device_key) \
+            and p.device_id in settings.device_key_map():
+        return
+    raise HTTPException(401, "bad device key")
+
+
 @api.post("/readings")
 def post_reading(p: ReadingIn, db: Session = Depends(get_db), x_device_key: str | None = Header(None)):
-    # A device with no configured key is always rejected (the simulator does not use this endpoint).
-    key = settings.device_key_map().get(p.device_id)
-    if not key or not x_device_key or not hmac.compare_digest(key.encode(), x_device_key.encode()):
-        raise HTTPException(401, "bad device key")
+    _check_device_key(p, x_device_key)
     try:
         r, new = ingest(db, p)
     except IngestError as e:
@@ -238,6 +258,34 @@ def post_reading(p: ReadingIn, db: Session = Depends(get_db), x_device_key: str 
     open_alerts = [] if r is None else db.scalars(
         select(Alert).where(Alert.manhole_id == r.manhole_id, Alert.status == "open")).all()
     return {"ok": True, "duplicate": r is None, "alerts": [alert_out(a) for a in open_alerts]}
+
+
+class BatchIn(BaseModel):
+    readings: list[ReadingIn]
+
+
+@api.post("/readings/batch")
+def post_readings_batch(body: BatchIn, db: Session = Depends(get_db), x_device_key: str | None = Header(None)):
+    """NODE_2 uploads its own reading and NODE_1's relayed LoRa reading in one HTTPS call.
+    Each item is checked like POST /readings; one bad item does not block the others."""
+    if not 1 <= len(body.readings) <= 20:
+        raise HTTPException(422, "send 1 to 20 readings")
+    results = []
+    for p in body.readings:
+        try:
+            _check_device_key(p, x_device_key)
+            r, _ = ingest(db, p)
+            open_alerts = [] if r is None else db.scalars(
+                select(Alert).where(Alert.manhole_id == r.manhole_id, Alert.status == "open")).all()
+            results.append({"device_id": p.device_id, "seq": p.seq, "ok": True, "duplicate": r is None,
+                            "alerts": [alert_out(a) for a in open_alerts]})
+        except HTTPException as e:
+            db.rollback()
+            results.append({"device_id": p.device_id, "seq": p.seq, "ok": False, "error": e.detail})
+        except IngestError as e:
+            db.rollback()
+            results.append({"device_id": p.device_id, "seq": p.seq, "ok": False, "error": e.msg})
+    return {"ok": all(x["ok"] for x in results), "results": results}
 
 
 # ---------- manholes ----------

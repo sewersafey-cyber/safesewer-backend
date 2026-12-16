@@ -34,6 +34,10 @@ class ReadingIn(BaseModel):
     battery_v: float | None = None
     rssi_dbm: int | None = None
     uptime_s: int | None = None
+    # 2-node LoRa setup: NODE_2 (SS-PN-002) uploads NODE_1's packet for it
+    relayed_by: str | None = None      # device_id of the gateway node that uploaded this reading
+    lora_rssi_dbm: int | None = None   # signal of the LoRa packet as heard by the gateway
+    lora_snr_db: float | None = None
 
 
 class IngestError(Exception):
@@ -65,13 +69,16 @@ def ingest(db: Session, p: ReadingIn) -> tuple[Reading | None, list[Alert]]:
 
     r = Reading(
         device_id=dev.id, manhole_id=mh.id, seq=p.seq, ts=ts, ts_from_server=from_server,
-        simulated=p.simulated or dev.simulated,
+        simulated=p.simulated, relayed_by=p.relayed_by,
+        lora_rssi_dbm=p.lora_rssi_dbm, lora_snr_db=p.lora_snr_db,
         mq136=p.gas_raw.mq136, mq7=p.gas_raw.mq7, mq4=p.gas_raw.mq4, gas_warm=p.gas_warm,
         water_distance_cm=p.water_distance_cm, water_level_cm=level, temp_c=p.temp_c, rh_pct=p.rh_pct,
         lat=p.gps.lat if p.gps and p.gps.fix else None, lon=p.gps.lon if p.gps and p.gps.fix else None,
         battery_v=p.battery_v, rssi_dbm=p.rssi_dbm,
     )
     db.add(r)
+    if not p.simulated and dev.simulated:
+        dev.simulated = False  # a real node has taken over; the simulator stops for this device
     dev.last_seq, dev.last_seen = p.seq, utcnow()
     dev.battery_v, dev.rssi_dbm, dev.uptime_s = p.battery_v, p.rssi_dbm, p.uptime_s
     if p.fw:

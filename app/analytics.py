@@ -5,6 +5,7 @@ from statistics import mean, median
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .config import LOW_BATTERY_V as C_LOW_BATTERY_V
 from .config import SAFETY_FOOTER, WATER_LIMITS
 from .models import Alert, Device, Manhole, MethaneEvent, Reading, utcnow
 from .rules import gas_baseline
@@ -131,7 +132,7 @@ def suggestions(db: Session, manhole_id: str) -> dict:
         s.append({"key": "suggest.ventilate", "text": "Gas trend rose. Plan forced ventilation and a check with a calibrated multi-gas detector before any work."})
     if events >= 2:
         s.append({"key": "suggest.methane_followup", "text": "Repeated methane-sensor events. Consider a follow-up survey with a calibrated methane instrument."})
-    if dev and dev.battery_v is not None and dev.battery_v < 3.6:
+    if dev and dev.battery_v is not None and dev.battery_v < C_LOW_BATTERY_V + 0.2:
         s.append({"key": "suggest.battery", "text": f"Device battery is low ({dev.battery_v:.2f} V). Plan a battery swap."})
     if dev and dev.missed_readings > 10:
         s.append({"key": "suggest.connectivity", "text": "Many readings were missed. Check WiFi signal and power at the device."})

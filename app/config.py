@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     sms_gateway_user: str = ""
     sms_gateway_pass: str = ""
     supervisor_phone: str = "+910000000000"
-    offline_after_s: int = 120
+    # Real nodes send once every 10 min, so "offline" = no reading for 25 min (2.5 cycles)
+    offline_after_s: int = 1500
     # Signs login tokens. Set a long random value in .env; if empty, a new one is made at each start.
     app_secret: str = ""
     token_hours: int = 24 * 7
@@ -33,7 +34,7 @@ class Settings(BaseSettings):
     # Optional key for the external DRP/SHI runner (header X-Service-Key)
     service_key: str = ""
     # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
-    stagnant_window_min: float = 20
+    stagnant_window_min: float = 30
     # Days of SIMULATED history to backfill on an empty database (0 = off)
     seed_history_days: int = 14
     # Run the DRP/SHI module inside the backend every N seconds (0 = off)
@@ -64,7 +65,7 @@ GAS_RISE_LIMITS = {
 WATER_LIMITS = (0.60, 0.80)          # warning, danger
 STAGNANT_MIN_LEVEL_FRAC = 0.40       # only "stagnant" if water is at least this high
 STAGNANT_MAX_CHANGE_CM = 2.0         # level changed less than this = not draining
-LOW_BATTERY_V = 3.5
+LOW_BATTERY_V = 6.8   # 2S 18650 pack (7.4 V nominal, 8.4 V full): about 3.4 V per cell
 METHANE_EVENT_RISE = GAS_RISE_LIMITS["mq4"][0]
 BASELINE_READINGS = 10
 

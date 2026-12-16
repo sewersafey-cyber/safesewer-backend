@@ -25,7 +25,8 @@ def _row(r: dict, mh_id: str, dev_id: str, shift: timedelta) -> dict:
                 mq136=g["mq136"], mq7=g["mq7"], mq4=g["mq4"], gas_warm=True,
                 water_distance_cm=r["water_distance_cm"], water_level_cm=r["water_level_cm"],
                 temp_c=r["temp_c"], rh_pct=r["rh_pct"], lat=None, lon=None,
-                battery_v=r["battery_v"], rssi_dbm=r["rssi_dbm"])
+                battery_v=round(r["battery_v"] * 2, 2),  # generator gives 1-cell volts; packs are 2S
+                rssi_dbm=r["rssi_dbm"])
 
 
 COLS = ["device_id", "manhole_id", "seq", "ts", "ts_from_server", "simulated", "mq136", "mq7", "mq4", "gas_warm",

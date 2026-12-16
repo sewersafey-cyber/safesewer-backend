@@ -15,6 +15,11 @@ Every endpoint needs `Authorization: Bearer <token>`, except `/health`, the two 
 - **Everything else is admin/supervisor only:** creating tasks, simulator control, emergencies list and resolve, audit, exports, devices, analytics, SMS test and reading history.
 - The audit log always records the logged-in user from the token, never a name sent in the request body.
 
+## Hardware (2-node LoRa baseline, 16 Dec)
+NODE_1 (SS-PN-001) sends over LoRa to NODE_2 (SS-PN-002). NODE_2 posts both readings over WiFi, either with `POST /readings/batch` or as two `POST /readings` calls.
+On NODE_1's reading it uses its own `X-Device-Key` and adds `"relayed_by": "SS-PN-002"`. The first real (`simulated:false`) reading from a device stops the simulator for that manhole.
+Change `DEVICE_KEYS` on Render before real nodes post. The defaults are in this public repo.
+
 ## Safety rules built into the code
 - MQ-136, MQ-7 and MQ-4 values are raw ESP32 ADC counts (0 to 4095). They show trends, **not ppm**.
 - Alarm limits are fixed numbers in `app/config.py`. They are never learned or changed automatically.
@@ -57,7 +62,7 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 ## Main endpoints (all under `/api/v1`)
 | Area | Endpoints |
 |---|---|
-| Readings | `POST /readings` (header `X-Device-Key`) |
+| Readings | `POST /readings`, `POST /readings/batch` (header `X-Device-Key`; NODE_2 relays NODE_1 with `relayed_by`) |
 | Manholes | `GET /manholes`, `GET /manholes/{id}`, `GET /manholes/{id}/readings` (returns `{manhole_id, simulated, readings}`) |
 | DRP/SHI | `GET /manholes/{id}/water-level` (14 days by default; null = failed reading), `POST`/`GET /manholes/{id}/scores` (stored and returned as-is) |
 | Alerts | `GET /alerts?status=open`, `POST /alerts/{id}/ack` `{by}` |
@@ -71,10 +76,10 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 |---|---|
 | gas_rise | Any MQ reading rises 300 ADC counts above that manhole's baseline (warning) or 700 (danger). Baseline = median of the first 10 warm readings. |
 | water_rise | Water at 60% of the manhole depth (warning) or 80% (danger) |
-| water_stagnant | Water at 40% depth or more, and it changed less than 2 cm over the stagnant window |
+| water_stagnant | Water at 40% depth or more, and it changed less than 2 cm over the stagnant window (30 min by default) |
 | gas_and_stagnant | gas_rise and water_stagnant at the same time (danger) |
-| device_offline | No reading for 120 s |
-| low_battery | Below 3.5 V (info) |
+| device_offline | No reading for 25 min (nodes send every 10 min) |
+| low_battery | 2S pack below 6.8 V (info) |
 
 ## SMS (free: an Android phone as the SMS sender)
 The team decided on 11 Dec to send SMS from the server, and to keep it free. The backend sends each SMS through the open-source **SMS Gateway for Android** app (sms-gate.app).

@@ -57,6 +57,9 @@ class Reading(Base):
     lon: Mapped[float | None] = mapped_column(Float, nullable=True)
     battery_v: Mapped[float | None] = mapped_column(Float, nullable=True)
     rssi_dbm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    relayed_by: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    lora_rssi_dbm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    lora_snr_db: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class Alert(Base):

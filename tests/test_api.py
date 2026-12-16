@@ -17,7 +17,7 @@ def admin_login(c):
 def reading(seq, minutes, mq136=600, mq4=900, dist=125.0, warm=True, dev="SS-PN-001"):
     return {"device_id": dev, "seq": seq, "ts": (T0 + timedelta(minutes=minutes)).isoformat(),
             "gas_raw": {"mq136": mq136, "mq7": 480, "mq4": mq4}, "gas_warm": warm,
-            "water_distance_cm": dist, "battery_v": 4.0}
+            "water_distance_cm": dist, "battery_v": 8.0}
 
 
 def test_history_and_scores():
