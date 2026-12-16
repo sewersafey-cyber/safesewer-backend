@@ -227,7 +227,9 @@ def get_mh(db: Session, mh_id: str) -> Manhole:
 # ---------- readings ----------
 @api.post("/readings")
 def post_reading(p: ReadingIn, db: Session = Depends(get_db), x_device_key: str | None = Header(None)):
-    if settings.device_key_map().get(p.device_id) != x_device_key:
+    # A device with no configured key is always rejected (the simulator does not use this endpoint).
+    key = settings.device_key_map().get(p.device_id)
+    if not key or not x_device_key or not hmac.compare_digest(key.encode(), x_device_key.encode()):
         raise HTTPException(401, "bad device key")
     try:
         r, new = ingest(db, p)
