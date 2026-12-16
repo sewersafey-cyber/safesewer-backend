@@ -50,7 +50,9 @@ OVERFLOW_HORIZON_MIN = 120    # rising water that would overflow within 2 h -> h
 RISE_RATE_WINDOW_MIN = 15     # rise rate measured over the last 15 min
 
 # ---------------- Data quality ----------------
-EXPECTED_INTERVAL_S = 30      # contract: one reading every 30 s
+EXPECTED_INTERVAL_S = 600     # fallback only: real nodes send every 10 min (16 Dec).
+                              # The actual interval is worked out from the data (median gap),
+                              # so 30 s simulated data and 10 min real data both work.
 MIN_COMPLETENESS = 0.5        # below 50 % of expected readings -> "insufficient data"
 MAX_STALE_MIN = 30            # last reading older than this -> "insufficient data"
 FLATLINE_MIN = 120            # water level identical for 2 h -> sensor may be stuck

@@ -114,7 +114,7 @@ def _rain_storms(rain: list, start: datetime, end: datetime, days: int) -> tuple
 
 
 def generate(scenario: str = "normal", end: datetime | None = None, days: int = C.PROFILE_DAYS,
-             interval_s: int = C.EXPECTED_INTERVAL_S, seed: int = 7, rain_file: str | None = None) -> dict:
+             interval_s: int = 30, seed: int = 7, rain_file: str | None = None) -> dict:
     """Returns {"scenario", "end", "storms", "readings": {manhole_id: [reading dict, ...]}}.
 
     rain_file: replay real hourly rainfall (e.g. data/pune_rain_2025_jun_sep.json)

@@ -69,3 +69,10 @@ def level_at_end(points: list[Point], end: datetime, span_min: float = 5) -> Opt
     """Median level over the last few minutes (smooths out one noisy ping)."""
     vals = [v for t, v in valid(points) if end - timedelta(minutes=span_min) <= t <= end]
     return median(vals)
+
+
+def typical_interval_s(points: list[Point], fallback: float) -> float:
+    """Median gap between consecutive valid readings (robust to a few missing ones)."""
+    ts = [t for t, _ in valid(points)]
+    gaps = [(b - a).total_seconds() for a, b in zip(ts, ts[1:]) if (b - a).total_seconds() > 0]
+    return median(gaps) if len(gaps) >= 10 else fallback

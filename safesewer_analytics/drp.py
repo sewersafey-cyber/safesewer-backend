@@ -114,9 +114,11 @@ def detect_events(points: list[Point], baseline: float) -> list[Event]:
     last_in_band: Optional[datetime] = None
     candidate: Optional[datetime] = None   # first time back in band
     prev_t: Optional[datetime] = None
+    from .series import typical_interval_s
+    step_min = typical_interval_s(points, C.EXPECTED_INTERVAL_S) / 60.0
 
     for t, v in valid(points):
-        gap = prev_t is not None and minutes(prev_t, t) > 30
+        gap = prev_t is not None and minutes(prev_t, t) > max(30, 3 * step_min)
         prev_t = t
         if ev is None:
             if v <= band:
@@ -140,7 +142,7 @@ def detect_events(points: list[Point], baseline: float) -> list[Event]:
         if v <= band:
             if candidate is None:
                 candidate = t
-            elif minutes(candidate, t) >= C.RECOVERY_PERSIST_MIN:
+            elif minutes(candidate, t) >= C.RECOVERY_PERSIST_MIN:   # with 10-min readings: the next reading
                 ev.recovered_at = candidate
                 events.append(ev)
                 ev, candidate, last_in_band = None, None, t

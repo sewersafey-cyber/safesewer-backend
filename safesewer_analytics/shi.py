@@ -25,7 +25,7 @@ from typing import Optional
 
 from . import config as C
 from .drp import Event
-from .series import Point, valid, window, percentile, median, clamp, minutes, level_at_end
+from .series import Point, valid, window, percentile, median, clamp, minutes, level_at_end, typical_interval_s
 
 
 def _water_abnormality(points: list[Point], now: datetime, base: float, overflow: float) -> tuple[float, list[dict], dict]:
@@ -88,19 +88,24 @@ def _drainage(events: list[Event], now: datetime) -> tuple[Optional[float], list
     return d, reasons, info
 
 
-def _overflow(points: list[Point], now: datetime, base: float, overflow: float) -> tuple[float, list[dict], dict]:
-    level = level_at_end(points, now)
+def _overflow(points: list[Point], now: datetime, base: float, overflow: float, interval_s: float) -> tuple[float, list[dict], dict]:
+    step_min = interval_s / 60.0
+    level = level_at_end(points, now, span_min=max(5.0, 1.5 * step_min))
     if level is None:
         return 0.0, [], {"level_now_cm": None}
     frac = clamp((level - base) / max(overflow - base, 1.0))
     o_level = 100.0 * frac ** 2          # gentle near normal, steep near overflow
 
     # rise rate over the last 15 min (median of first 3 vs last 3 points)
-    w = valid(window(points, now - timedelta(minutes=C.RISE_RATE_WINDOW_MIN), now))
+    # at least 15 min, or 3 readings when they come slowly (10 min apart -> 30 min)
+    span = max(C.RISE_RATE_WINDOW_MIN, 3 * step_min + 1)
+    w = valid(window(points, now - timedelta(minutes=span), now))
     rate = 0.0
     if len(w) >= 6 and minutes(w[0][0], w[-1][0]) >= 5:
         a = median([v for _, v in w[:3]]); b = median([v for _, v in w[-3:]])
         rate = (b - a) / minutes(w[1][0], w[-2][0])
+    elif len(w) >= 2 and minutes(w[0][0], w[-1][0]) >= 5:     # few slow readings: first vs last
+        rate = (w[-1][1] - w[0][1]) / minutes(w[0][0], w[-1][0])
     o_rate, tto = 0.0, None
     if level >= overflow:
         o_rate, tto = 100.0, 0.0
@@ -121,11 +126,12 @@ def _overflow(points: list[Point], now: datetime, base: float, overflow: float) 
     return o, reasons, info
 
 
-def _data_quality(points: list[Point], now: datetime) -> tuple[float, list[dict], dict, bool]:
+def _data_quality(points: list[Point], now: datetime, interval_s: float) -> tuple[float, list[dict], dict, bool]:
     start = now - timedelta(hours=C.SHI_WINDOW_HOURS)
     w = window(points, start, now)
     vals = valid(w)
-    expected = C.SHI_WINDOW_HOURS * 3600 / C.EXPECTED_INTERVAL_S
+    expected = C.SHI_WINDOW_HOURS * 3600 / interval_s
+    late_min = max(5.0, 2 * interval_s / 60.0)     # one missed reading is not "stale"
     completeness = min(1.0, len(vals) / expected)
     stale_min = minutes(vals[-1][0], now) if vals else float("inf")
 
@@ -140,7 +146,7 @@ def _data_quality(points: list[Point], now: datetime) -> tuple[float, list[dict]
 
     q = 100.0 * (1.0 - completeness)
     q += 30.0 if flat else 0.0
-    q += 50.0 * clamp(stale_min / C.MAX_STALE_MIN) if stale_min > 5 else 0.0
+    q += 50.0 * clamp(stale_min / C.MAX_STALE_MIN) if stale_min > late_min else 0.0
     q = min(100.0, q)
 
     reasons = []
@@ -152,12 +158,13 @@ def _data_quality(points: list[Point], now: datetime) -> tuple[float, list[dict]
         reasons.append({"key": "shi.reason.sensor_stuck",
                         "text": f"Water sensor gave the same value for {longest/60:.1f} h (may be stuck)",
                         "values": {"hours": round(longest / 60, 1)}})
-    if stale_min > 5:
+    if stale_min > late_min:
         reasons.append({"key": "shi.reason.stale",
                         "text": "No reading received in the last " + ("24 h" if stale_min == float("inf") else f"{stale_min:.0f} min"),
                         "values": {"minutes": None if stale_min == float("inf") else round(stale_min)}})
-    insufficient = completeness < C.MIN_COMPLETENESS or stale_min > C.MAX_STALE_MIN
+    insufficient = completeness < C.MIN_COMPLETENESS or stale_min > max(C.MAX_STALE_MIN, 3 * interval_s / 60.0)
     info = {"completeness_pct": round(completeness * 100, 1),
+            "reading_interval_s": round(interval_s),
             "last_reading_min_ago": None if stale_min == float("inf") else round(stale_min, 1),
             "longest_flat_min": round(longest)}
     return q, reasons, info, insufficient
@@ -170,14 +177,15 @@ def shi_from_components(comps: dict, weights: dict = C.SHI_WEIGHTS) -> float:
 
 def compute_shi(points: list[Point], events: list[Event], base: Optional[float],
                 now: datetime, overflow_cm: float) -> dict:
-    q, q_reasons, q_info, insufficient = _data_quality(points, now)
+    interval_s = typical_interval_s(points, C.EXPECTED_INTERVAL_S)
+    q, q_reasons, q_info, insufficient = _data_quality(points, now, interval_s)
     if base is None or insufficient:
         return {"status": "insufficient_data", "score": None, "components": {"data_quality_penalty": round(q, 1)},
                 "weights": C.SHI_WEIGHTS, "reasons": q_reasons, "details": {"data_quality": q_info}}
 
     w, w_reasons, w_info = _water_abnormality(points, now, base, overflow_cm)
     d, d_reasons, d_info = _drainage(events, now)
-    o, o_reasons, o_info = _overflow(points, now, base, overflow_cm)
+    o, o_reasons, o_info = _overflow(points, now, base, overflow_cm, interval_s)
 
     comps = {"water_abnormality": w, "drainage_recovery": d, "overflow_risk": o, "data_quality_penalty": q}
     weights = dict(C.SHI_WEIGHTS)
