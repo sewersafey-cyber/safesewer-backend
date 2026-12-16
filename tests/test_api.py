@@ -1,15 +1,8 @@
-import os
-import tempfile
 from datetime import datetime, timedelta, timezone
 
-os.environ.setdefault("DATABASE_URL", "sqlite:///" + os.path.join(tempfile.mkdtemp(), "t.db"))
-os.environ["SIM_ENABLED"] = "false"
-os.environ["STAGNANT_WINDOW_MIN"] = "2"
-os.environ["ADMIN_PASSWORD"] = "test-admin-pw"
+from fastapi.testclient import TestClient
 
-from fastapi.testclient import TestClient  # noqa: E402
-
-from app.main import app  # noqa: E402
+from app.main import app
 
 KEY = {"X-Device-Key": "dev-key-001"}
 T0 = datetime(2030, 1, 1, 10, 0, tzinfo=timezone.utc)  # after the backfilled history
@@ -43,6 +36,15 @@ def test_history_and_scores():
         assert m["scores"]["manhole_id"] == "MH-PN-002" and "shi" in m["scores"]
         assert m["upstream"] == ["MH-PN-001"] and m["downstream"] == ["MH-PN-004"]
         assert c.get("/api/v1/alerts?status=open").json() == []  # history never triggers alerts
+
+
+def test_device_key_required():
+    with TestClient(app) as c:
+        # SS-PN-003 exists but has no configured key, so it must be rejected whatever is sent
+        for headers in ({}, {"X-Device-Key": ""}, {"X-Device-Key": "wrong"}, KEY):
+            r = c.post("/api/v1/readings", json=reading(1, 0, dev="SS-PN-003"), headers=headers)
+            assert r.status_code == 401
+        assert c.post("/api/v1/readings", json=reading(1, 0), headers={"X-Device-Key": "wrong"}).status_code == 401
 
 
 def test_flow():
