@@ -64,7 +64,9 @@ def _add_missing_columns():
     from sqlalchemy import inspect, text
     wanted = {
         "workers": [("pin_hash", "VARCHAR(200)")],
-        "sensor_readings": [("relayed_by", "VARCHAR(20)"), ("lora_rssi_dbm", "INTEGER"), ("lora_snr_db", "FLOAT")],
+        "sensor_readings": [("relayed_by", "VARCHAR(20)"), ("lora_rssi_dbm", "INTEGER"), ("lora_snr_db", "FLOAT"),
+                            ("health", "JSON")],
+        "devices": [("health", "JSON"), ("health_at", "TIMESTAMP")],
     }
     insp = inspect(engine)
     for table, cols in wanted.items():
@@ -188,7 +190,9 @@ def reading_out(r: Reading | None) -> dict | None:
     return {"ts": iso(r.ts), "device_id": r.device_id, "simulated": r.simulated, "seq": r.seq,
             "gas_raw": {"mq136": r.mq136, "mq7": r.mq7, "mq4": r.mq4}, "gas_warm": r.gas_warm,
             "water_distance_cm": r.water_distance_cm, "water_level_cm": r.water_level_cm,
-            "temp_c": r.temp_c, "rh_pct": r.rh_pct, "battery_v": r.battery_v, "rssi_dbm": r.rssi_dbm}
+            "temp_c": r.temp_c, "rh_pct": r.rh_pct, "battery_v": r.battery_v, "rssi_dbm": r.rssi_dbm,
+            "relayed_by": r.relayed_by, "lora_rssi_dbm": r.lora_rssi_dbm, "lora_snr_db": r.lora_snr_db,
+            "health": r.health}
 
 
 def latest_score(db: Session, mh_id: str) -> dict | None:
@@ -218,6 +222,7 @@ def manhole_out(db: Session, mh: Manhole, for_worker: bool = False) -> dict:
     return {"id": mh.id, "name": mh.name, "area": mh.area, "lat": mh.lat, "lon": mh.lon, "depth_cm": mh.depth_cm,
             "upstream": list(upstream), "downstream": [mh.downstream_id] if mh.downstream_id else [],
             "device_id": dev.id if dev else None, "simulated": bool(dev and dev.simulated), "status": status,
+            "device_health": dev.health if dev else None,
             "open_alerts": len(open_alerts), "last_seen": iso(dev.last_seen) if dev else None,
             "latest": reading_out(last),
             "shi_score": _score(scores, "shi"), "drp_score": _score(scores, "drp"),
@@ -686,7 +691,9 @@ def devices(db: Session = Depends(get_db), user: Principal = Depends(staff)):
         out.append({"id": d.id, "manhole_id": d.manhole_id, "simulated": d.simulated, "fw": d.fw,
                     "last_seen": iso(d.last_seen), "online": age is not None and age <= settings.offline_after_s,
                     "battery_v": d.battery_v, "rssi_dbm": d.rssi_dbm, "uptime_s": d.uptime_s,
-                    "missed_readings": d.missed_readings})
+                    "missed_readings": d.missed_readings,
+                    # null health = firmware did not send it (or simulated). No data at all = see "online".
+                    "health": d.health, "health_at": iso(d.health_at)})
     return out
 
 

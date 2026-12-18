@@ -79,6 +79,7 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | water_stagnant | Water at 40% depth or more, and it changed less than 2 cm over the stagnant window (30 min by default) |
 | gas_and_stagnant | gas_rise and water_stagnant at the same time (danger) |
 | device_offline | No reading for 25 min (nodes send every 10 min) |
+| gas_sensor_saturated | Firmware health says an MQ sensor is stuck at its maximum: possible very high gas (danger, even when not warmed up) |
 | low_battery | 2S pack below 6.8 V (info) |
 
 ## SMS (free: an Android phone as the SMS sender)

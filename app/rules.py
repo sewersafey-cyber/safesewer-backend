@@ -78,6 +78,12 @@ def evaluate(db: Session, r: Reading, mh: Manhole) -> list[tuple[str, str, str, 
     if stagnant and gas_level:
         found.append(("gas_and_stagnant", "danger", "gas trend rising while water is not draining", None))
 
+    # A gas sensor stuck at its maximum can mean very high gas: always danger, warm or not.
+    sat = [g for g in GASES if (r.health or {}).get(g) == "saturated"]
+    if sat:
+        found.append(("gas_sensor_saturated", "danger",
+                      f"{', '.join(sat)} reading at maximum: possible very high gas, or sensor fault", sat[0]))
+
     if r.battery_v is not None and r.battery_v < C.LOW_BATTERY_V:
         found.append(("low_battery", "info", f"battery {r.battery_v:.2f} V", "battery"))
     return found

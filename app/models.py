@@ -33,6 +33,8 @@ class Device(Base):
     battery_v: Mapped[float | None] = mapped_column(Float, nullable=True)
     rssi_dbm: Mapped[int | None] = mapped_column(Integer, nullable=True)
     uptime_s: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    health: Mapped[dict | None] = mapped_column(JSON, nullable=True)        # latest firmware self-check
+    health_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class Reading(Base):
@@ -60,6 +62,7 @@ class Reading(Base):
     relayed_by: Mapped[str | None] = mapped_column(String(20), nullable=True)
     lora_rssi_dbm: Mapped[int | None] = mapped_column(Integer, nullable=True)
     lora_snr_db: Mapped[float | None] = mapped_column(Float, nullable=True)
+    health: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class Alert(Base):

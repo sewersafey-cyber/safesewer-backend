@@ -19,6 +19,20 @@ class Gps(BaseModel):
     fix: bool = False
 
 
+class Health(BaseModel):
+    """Per-part self-check from the firmware (v0.5.0). Unknown values are kept as text, never rejected."""
+    model_config = {"extra": "allow"}
+    mq136: str | None = None      # ok | warming | fail | saturated
+    mq7: str | None = None
+    mq4: str | None = None
+    ultrasonic: str | None = None  # ok | fail
+    aht20: str | None = None       # ok | fail
+    gps: str | None = None         # ok | no_fix | fail
+    gps_sats: int | None = None
+    lora: str | None = None        # ok | fail
+    boot_count: int | None = None
+
+
 class ReadingIn(BaseModel):
     device_id: str
     seq: int
@@ -38,6 +52,7 @@ class ReadingIn(BaseModel):
     relayed_by: str | None = None      # device_id of the gateway node that uploaded this reading
     lora_rssi_dbm: int | None = None   # signal of the LoRa packet as heard by the gateway
     lora_snr_db: float | None = None
+    health: Health | None = None
 
 
 class IngestError(Exception):
@@ -71,6 +86,7 @@ def ingest(db: Session, p: ReadingIn) -> tuple[Reading | None, list[Alert]]:
         device_id=dev.id, manhole_id=mh.id, seq=p.seq, ts=ts, ts_from_server=from_server,
         simulated=p.simulated, relayed_by=p.relayed_by,
         lora_rssi_dbm=p.lora_rssi_dbm, lora_snr_db=p.lora_snr_db,
+        health=p.health.model_dump(exclude_none=True) if p.health else None,
         mq136=p.gas_raw.mq136, mq7=p.gas_raw.mq7, mq4=p.gas_raw.mq4, gas_warm=p.gas_warm,
         water_distance_cm=p.water_distance_cm, water_level_cm=level, temp_c=p.temp_c, rh_pct=p.rh_pct,
         lat=p.gps.lat if p.gps and p.gps.fix else None, lon=p.gps.lon if p.gps and p.gps.fix else None,
@@ -83,6 +99,8 @@ def ingest(db: Session, p: ReadingIn) -> tuple[Reading | None, list[Alert]]:
     dev.battery_v, dev.rssi_dbm, dev.uptime_s = p.battery_v, p.rssi_dbm, p.uptime_s
     if p.fw:
         dev.fw = p.fw
+    if p.health:
+        dev.health, dev.health_at = p.health.model_dump(exclude_none=True), ts
     db.flush()
     new_alerts = rules.apply(db, r, mh)
     db.commit()

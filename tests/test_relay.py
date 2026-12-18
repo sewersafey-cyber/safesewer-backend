@@ -40,3 +40,20 @@ def test_relay_and_batch():
             assert db.get(Device, "SS-PN-001").simulated is False
             last = db.query(Reading).filter(Reading.device_id == "SS-PN-001").order_by(Reading.id.desc()).first()
             assert last.relayed_by == "SS-PN-002" and last.lora_rssi_dbm == -99 and last.simulated is False
+
+
+def test_health_stored_and_saturation_alert():
+    H = {"mq136": "saturated", "mq7": "warming", "mq4": "fail", "ultrasonic": "ok", "aht20": "fail",
+         "gps": "no_fix", "gps_sats": 4, "lora": "ok", "boot_count": 3}
+    with TestClient(app) as c:
+        k2 = {"X-Device-Key": "dev-key-002"}
+        res = c.post("/api/v1/readings/batch", headers=k2, json={"readings": [
+            r("SS-PN-001", 950, relayed_by="SS-PN-002", gas_warm=False, health=H)]}).json()
+        assert res["ok"], res
+        assert any(a["type"] == "gas_sensor_saturated" and a["level"] == "danger" for a in res["results"][0]["alerts"])
+        c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "test-admin-pw"})
+        tok = c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "test-admin-pw"}).json()["token"]
+        c.headers["Authorization"] = f"Bearer {tok}"
+        dev = next(d for d in c.get("/api/v1/devices").json() if d["id"] == "SS-PN-001")
+        assert dev["health"]["mq4"] == "fail" and dev["health"]["gps_sats"] == 4 and dev["health_at"]
+        assert c.get("/api/v1/manholes/MH-PN-001").json()["device_health"]["mq136"] == "saturated"
