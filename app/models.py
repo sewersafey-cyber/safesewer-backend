@@ -15,8 +15,9 @@ class Manhole(Base):
     id: Mapped[str] = mapped_column(String(20), primary_key=True)  # MH-PN-001
     name: Mapped[str] = mapped_column(String(100))
     area: Mapped[str] = mapped_column(String(100), default="")
-    lat: Mapped[float] = mapped_column(Float)
-    lon: Mapped[float] = mapped_column(Float)
+    # Filled from the node's GPS fix (or set by an admin). Null = no location yet.
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
     depth_cm: Mapped[float] = mapped_column(Float, default=150.0)
     downstream_id: Mapped[str | None] = mapped_column(String(20), nullable=True)
 

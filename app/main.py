@@ -23,25 +23,8 @@ from .models import (StaffUser, Alert, AlertDelivery, AuditLog, Checkin, Device,
                      Score, Task, Worker, utcnow)
 from .notify import send_sms
 from .seed import seed
-from .simulator import sim
 
 logging.basicConfig(level=logging.INFO)
-
-
-def _backfill_blocking():
-    from .history import backfill
-    with SessionLocal() as db:
-        backfill(db, settings.seed_history_days)
-
-
-async def history_then_scores():
-    if settings.sim_enabled and settings.seed_history_days > 0:
-        try:
-            await asyncio.to_thread(_backfill_blocking)
-        except Exception:
-            logging.getLogger("safesewer.history").exception("history backfill failed")
-    if settings.scores_every_s > 0:
-        await scores_loop()
 
 
 async def scores_loop():
@@ -111,11 +94,12 @@ async def lifespan(app: FastAPI):
     _add_missing_columns()
     with SessionLocal() as db:
         seed(db)
+        if settings.purge_simulated_on_start:
+            from .cleanup import real_data_only
+            real_data_only(db)
     tasks = [asyncio.create_task(offline_watch())]
-    # History loads in the background so the API is usable at once; scores start after it.
-    tasks.append(asyncio.create_task(history_then_scores()))
-    if settings.sim_enabled:
-        tasks.append(asyncio.create_task(sim.run(settings.sim_interval_s)))
+    if settings.scores_every_s > 0:
+        tasks.append(asyncio.create_task(scores_loop()))
     yield
     for t in tasks:
         t.cancel()
@@ -303,6 +287,31 @@ def list_manholes(db: Session = Depends(get_db), user: Principal = Depends(curre
 @api.get("/manholes/{mh_id}")
 def get_manhole(mh_id: str, db: Session = Depends(get_db), user: Principal = Depends(current)):
     return manhole_out(db, get_mh(db, mh_id), for_worker=not user.is_staff)
+
+
+class ManholePatch(BaseModel):
+    name: str | None = None
+    area: str | None = None
+    depth_cm: float | None = None
+    lat: float | None = None
+    lon: float | None = None
+    downstream_id: str | None = None
+
+
+@api.patch("/manholes/{mh_id}")
+def patch_manhole(mh_id: str, body: ManholePatch, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    """Set real details measured on site (depth, name, location). Only fields sent are changed."""
+    mh = get_mh(db, mh_id)
+    changes = body.model_dump(exclude_unset=True)
+    if "depth_cm" in changes and not (20 <= (changes["depth_cm"] or 0) <= 2000):
+        raise HTTPException(422, "depth_cm must be between 20 and 2000")
+    if changes.get("downstream_id"):
+        get_mh(db, changes["downstream_id"])
+    for k, v in changes.items():
+        setattr(mh, k, v)
+    audit(db, user.id, "manhole_updated", mh_id, **{k: v for k, v in changes.items()})
+    db.commit()
+    return manhole_out(db, mh)
 
 
 @api.get("/manholes/{mh_id}/readings")
@@ -776,26 +785,11 @@ def report_pdf(db: Session = Depends(get_db), user: Principal = Depends(staff)):
                     headers={"Content-Disposition": "attachment; filename=safesewer_report.pdf"})
 
 
-# ---------- simulator control ----------
-class ScenarioIn(BaseModel):
-    scenario: Literal["normal", "blockage", "gas_rise", "rain_surge"]
-    manhole_id: str | None = None
-
-
-@api.post("/sim/scenario")
-def set_scenario(body: ScenarioIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
-    if not settings.sim_enabled:
-        raise HTTPException(400, "simulator is off (SIM_ENABLED=false)")
-    sim.set_scenario(body.scenario, body.manhole_id)
-    audit(db, user.id, "sim_scenario", body.manhole_id or "", scenario=body.scenario)
-    db.commit()
-    return {"ok": True, "scenario": body.scenario, "manhole_id": sim.target, "simulated": True}
-
-
+# ---------- simulator (removed) ----------
 @api.get("/sim/status")
 def sim_status(user: Principal = Depends(staff)):
-    return {"enabled": settings.sim_enabled, "scenario": sim.scenario, "target": sim.target,
-            "tick": sim.tick_in_scenario, "nodes": list(sim.nodes)}
+    """Kept so older dashboards don't break. All data now comes from the two real nodes."""
+    return {"enabled": False, "scenario": None, "target": None, "tick": 0, "nodes": []}
 
 
 @app.get("/health")

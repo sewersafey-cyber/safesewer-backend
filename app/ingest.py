@@ -99,6 +99,9 @@ def ingest(db: Session, p: ReadingIn) -> tuple[Reading | None, list[Alert]]:
     dev.battery_v, dev.rssi_dbm, dev.uptime_s = p.battery_v, p.rssi_dbm, p.uptime_s
     if p.fw:
         dev.fw = p.fw
+    # The manhole's map position comes from its node's GPS, never from made-up coordinates
+    if not p.simulated and r.lat is not None and r.lon is not None:
+        mh.lat, mh.lon = r.lat, r.lon
     if p.health:
         dev.health, dev.health_at = p.health.model_dump(exclude_none=True), ts
     db.flush()

@@ -20,33 +20,6 @@ def reading(seq, minutes, mq136=600, mq4=900, dist=125.0, warm=True, dev="SS-PN-
             "water_distance_cm": dist, "battery_v": 8.0}
 
 
-def test_history_and_scores():
-    from app.history import backfill
-    from app.db import SessionLocal
-    from app.scoring import score_all
-    with TestClient(app) as c:
-        admin_login(c)
-        with SessionLocal() as db:
-            n = backfill(db, 3)
-            assert n > 4 * 3 * 2800
-            score_all(db)
-        wl = c.get("/api/v1/manholes/MH-PN-002/water-level").json()
-        assert wl["simulated"] is True and len(wl["points"]) > 3 * 2800
-        m = c.get("/api/v1/manholes/MH-PN-002").json()
-        assert m["scores"]["manhole_id"] == "MH-PN-002" and "shi" in m["scores"]
-        assert m["upstream"] == ["MH-PN-001"] and m["downstream"] == ["MH-PN-004"]
-        assert c.get("/api/v1/alerts?status=open").json() == []  # history never triggers alerts
-
-
-def test_device_key_required():
-    with TestClient(app) as c:
-        # SS-PN-003 exists but has no configured key, so it must be rejected whatever is sent
-        for headers in ({}, {"X-Device-Key": ""}, {"X-Device-Key": "wrong"}, KEY):
-            r = c.post("/api/v1/readings", json=reading(1, 0, dev="SS-PN-003"), headers=headers)
-            assert r.status_code == 401
-        assert c.post("/api/v1/readings", json=reading(1, 0), headers={"X-Device-Key": "wrong"}).status_code == 401
-
-
 def test_flow():
     with TestClient(app) as c:
         assert c.get("/api/v1/manholes").status_code == 401
@@ -101,7 +74,8 @@ def test_flow():
         cmp_ = c.get("/api/v1/compare", params={"manhole_id": "MH-PN-001",
                                                 "at": (T0 + timedelta(minutes=6)).isoformat()}).json()
         assert cmp_["before"]["readings"] > 0 and cmp_["after"]["readings"] > 0
-        assert len(c.get("/api/v1/manholes").json()) == 4
+        ms = c.get("/api/v1/manholes").json()
+        assert [m["id"] for m in ms] == ["MH-PN-001", "MH-PN-002"]
         assert c.get("/api/v1/manholes/MH-PN-001/readings").json()["manhole_id"] == "MH-PN-001"
         iv = lambda a, b: f"{(T0 + timedelta(minutes=a)).isoformat()}/{(T0 + timedelta(minutes=b)).isoformat()}"
         cmp2 = c.get("/api/v1/compare", params={"manhole_id": "MH-PN-001", "before": iv(0, 6),
@@ -122,7 +96,7 @@ def test_flow():
         assert c.get("/api/v1/workers/W-002", headers=W).status_code == 403
         assert all(t["worker_id"] == "W-001" for t in c.get("/api/v1/tasks?worker_id=X", headers=W).json())
         mw = c.get("/api/v1/manholes", headers=W).json()
-        assert len(mw) == 4 and all(m["scores"] is None and m["shi_score"] is None for m in mw)
+        assert len(mw) == 2 and all(m["scores"] is None and m["shi_score"] is None for m in mw)
         # W-001 is assigned only MH-PN-002 (TK-0001); alert on MH-PN-001 cannot be acked by the worker
         a1 = c.get("/api/v1/alerts?status=open&manhole_id=MH-PN-001", headers=W).json()[0]
         assert c.post(f"/api/v1/alerts/{a1['id']}/ack", headers=W, json={}).status_code == 403

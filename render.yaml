@@ -19,12 +19,6 @@ services:
         value: admin
       - key: ADMIN_PASSWORD      # set your own in the Render dashboard
         sync: false
-      - key: SIM_ENABLED
-        value: "true"
-      - key: SIM_INTERVAL_S
-        value: "30"
-      - key: SEED_HISTORY_DAYS
-        value: "14"
       - key: SCORES_EVERY_S
         value: "300"
       - key: SMS_PROVIDER

@@ -3,8 +3,9 @@
 The shared API for the SafeSewer website, the cleaner app and the DRP/SHI module.
 It follows the data contract in the project folder (`contracts/data-contract-v0.1.md`, currently at v0.2).
 
-**Status:** this is a demo prototype. All 4 demo manholes (MH-PN-003 -> 001 -> 002 -> 004) are **simulated** right now, and every simulated reading,
-alert and report is flagged `simulated: true`. Nothing has been tested with real hardware yet.
+**Status:** prototype that uses **real data only**, from the two nodes. NODE_1 = SS-PN-001 at MH-PN-001, and NODE_2 = SS-PN-002 at MH-PN-002 (gateway).
+There's no simulator and no generated history. A manhole's map position comes from its node's GPS fix, or an admin sets it with `PATCH /manholes/{id}`. Until then the location is `null`.
+On start, the backend removes any old simulated data and the demo-only manholes MH-PN-003/004. Real readings are never deleted. Set `PURGE_SIMULATED_ON_START=false` to skip this.
 
 ## Login and roles
 Every endpoint needs `Authorization: Bearer <token>`, except `/health`, the two login endpoints, `GET /config/limits`, and `POST /readings` (which uses `X-Device-Key`).
@@ -12,13 +13,12 @@ Every endpoint needs `Authorization: Bearer <token>`, except `/health`, the two 
 - **Cleaner app (worker):** `POST /api/v1/auth/login {phone, pin}` returns `{token, worker}`. The demo worker is 9876543210 / 1234.
 - A missing or bad token gets **401**, and a logged-in user without the right role gets **403**.
 - **Workers can:** see every manhole's alert status (safety info, without SHI/DRP scores), see their own profile and tasks, accept or finish their own tasks, check in, press SOS, and acknowledge alerts only for manholes they have an open task at.
-- **Everything else is admin/supervisor only:** creating tasks, simulator control, emergencies list and resolve, audit, exports, devices, analytics, SMS test and reading history.
+- **Everything else is admin/supervisor only:** creating tasks, editing manholes, emergencies list and resolve, audit, exports, devices, analytics, SMS test and reading history.
 - The audit log always records the logged-in user from the token, never a name sent in the request body.
 
 ## Hardware (2-node LoRa baseline, 16 Dec)
 NODE_1 (SS-PN-001) sends over LoRa to NODE_2 (SS-PN-002). NODE_2 posts both readings over WiFi, either with `POST /readings/batch` or as two `POST /readings` calls.
-On NODE_1's reading it uses its own `X-Device-Key` and adds `"relayed_by": "SS-PN-002"`. The first real (`simulated:false`) reading from a device stops the simulator for that manhole.
-Change `DEVICE_KEYS` on Render before real nodes post. The defaults are in this public repo.
+On NODE_1's reading it uses its own `X-Device-Key` and adds `"relayed_by": "SS-PN-002"`. Change `DEVICE_KEYS` on Render before real nodes post. The defaults are in this public repo.
 
 ## Safety rules built into the code
 - MQ-136, MQ-7 and MQ-4 values are raw ESP32 ADC counts (0 to 4095). They show trends, **not ppm**.
@@ -39,25 +39,15 @@ Open http://localhost:8000/docs for the interactive API page.
 1. Create a free project at supabase.com. Pick the Mumbai (ap-south-1) region and save the database password.
 2. Click **Connect**, then copy the **Session pooler** connection string. It works on normal IPv4 WiFi.
 3. In `.env`, set `DATABASE_URL=` to that string, put your password in it, and add `?sslmode=require` at the end.
-4. Start the backend. On first start it creates the tables. The API is ready straight away, and 14 days of simulated history load in the background using fast COPY. Watch for the "Backfilled ..." log line.
+4. Start the backend. On first start it creates the tables and the two nodes' manholes, with no sensor data.
 
-Never commit `.env`. Each teammate keeps their own copy. That starting history takes about 40 MB, and each later day adds about 3 MB at 30-second readings, which is well under the free 500 MB.
+Never commit `.env`. Each teammate keeps their own copy. One node sending every 2 minutes adds well under 1 MB a day, far below the free 500 MB.
 
 To reset the demo data, run `drop schema public cascade; create schema public;` in Supabase's SQL editor, then restart.
 
-## Simulated history and DRP/SHI
-On an empty database, the backend fills in `SEED_HISTORY_DAYS` (default 14) days of **simulated** history, using the DRP/SHI team's generator.
-This history skips the alert rules, so no old alerts appear. Startup takes about 5 seconds on SQLite.
-The DRP/SHI module, vendored in `safesewer_analytics/` (owned by Rushikesh, do not edit here), runs every `SCORES_EVERY_S` seconds (default 60).
-Its results are stored the same way as `POST /manholes/{id}/scores`.
-If you change the database tables, delete `safesewer.db`. There are no migrations yet.
-
-## Demo scenarios (simulator)
-```bash
-curl -X POST localhost:8000/api/v1/sim/scenario -H "content-type: application/json" \
-     -d '{"scenario":"blockage","manhole_id":"MH-PN-002"}'
-```
-The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short video, set `STAGNANT_WINDOW_MIN=2` in `.env` so that "not draining" alerts appear within minutes.
+## DRP/SHI
+The DRP/SHI module, vendored in `safesewer_analytics/` (owned by Rushikesh, do not edit here), runs every `SCORES_EVERY_S` seconds (default 300) on the real water-level readings.
+Until there is enough real history, it reports "insufficient data". If you change the database tables, delete `safesewer.db`.
 
 ## Main endpoints (all under `/api/v1`)
 | Area | Endpoints |
@@ -69,7 +59,7 @@ The scenarios are `normal`, `blockage`, `gas_rise` and `rain_surge`. For a short
 | App | `POST /auth/login`, `GET /auth/me`, `GET /workers`, `GET /workers/{id}`, `POST /workers/{id}/push-token`, `GET /tasks?worker_id=`, `POST /tasks`, `POST /tasks/{id}/accept`, `POST /tasks/{id}/done`, `POST /checkins`, `POST /emergency`, `GET /emergencies`, `POST /emergencies/{id}/resolve` |
 | Analysis | `GET /network/first-change`, `GET /methane/hotspots`, `GET /methane/events`, `GET /compare?manhole_id=&before=FROM/TO&after=FROM/TO`, `GET /suggestions` |
 | Admin | `GET /devices`, `GET /audit`, `POST /audit`, `GET /config/limits`, `GET /deliveries`, `GET /export.csv`, `GET /report.pdf` |
-| Demo | `POST /sim/scenario`, `GET /sim/status` |
+| Setup | `PATCH /manholes/{id}` (admin: name, area, depth_cm, lat, lon, downstream_id) |
 
 ## Alert rules (fixed)
 | Type | Rule |

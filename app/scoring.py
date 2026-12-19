@@ -29,7 +29,8 @@ def score_all(db: Session) -> None:
         try:
             pts, simulated = points_for(db, mh.id)
             prev = db.scalar(select(Score).where(Score.manhole_id == mh.id).order_by(Score.id.desc()).limit(1))
-            prev_shi = (prev.payload.get("shi") or {}).get("score") if prev else None
+            shi_prev = (prev.payload or {}).get("shi") if prev and isinstance(prev.payload, dict) else None
+            prev_shi = shi_prev.get("score") if isinstance(shi_prev, dict) else None
             payload = compute_scores(mh.id, pts, now, simulated, previous_shi=prev_shi)
             db.add(Score(manhole_id=mh.id, payload=payload))
         except Exception:

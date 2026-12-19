@@ -11,9 +11,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str = "sqlite:///./safesewer.db"
-    sim_enabled: bool = True
-    # 30 s matches the real ESP32 send rate and keeps the free Supabase database small
-    sim_interval_s: float = 30.0
     device_keys: str = "SS-PN-001:dev-key-001,SS-PN-002:dev-key-002"
     sms_provider: str = "console"
     fast2sms_api_key: str = ""
@@ -25,6 +22,8 @@ class Settings(BaseSettings):
     supervisor_phone: str = "+910000000000"
     # Real nodes send once every 10 min, so "offline" = no reading for 25 min (2.5 cycles)
     offline_after_s: int = 1500
+    # One-time clean-up at start: delete old simulated data and the demo-only manholes MH-PN-003/004
+    purge_simulated_on_start: bool = True
     # Signs login tokens. Set a long random value in .env; if empty, a new one is made at each start.
     app_secret: str = ""
     token_hours: int = 24 * 7
@@ -35,8 +34,6 @@ class Settings(BaseSettings):
     service_key: str = ""
     # Demo can shorten this (e.g. 2) so "not draining" shows within minutes
     stagnant_window_min: float = 30
-    # Days of SIMULATED history to backfill on an empty database (0 = off)
-    seed_history_days: int = 14
     # Run the DRP/SHI module inside the backend every N seconds (0 = off)
     scores_every_s: int = 300
     # Keep only this many score rows per manhole (score bodies are large)
