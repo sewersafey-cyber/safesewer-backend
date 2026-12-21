@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from . import config as C
 from .models import Alert, Manhole, SiteVisit, Worker, utcnow
-from .notify import send_sms
+from .notify import send_sms, supervisor_phones
 
 OPEN = ("on_site", "overdue")
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -86,7 +86,7 @@ def check_overdue(db: Session) -> None:
         phone = w.phone if w else "?"
         body = (f"\u26a0 SAFESEWER DANGER - CLEANER NOT OUT: {name.upper()} ({v.worker_id}, {phone}) AT "
                 f"{v.manhole_id} SINCE {ist_hm(v.checkin_at)}. CALL NOW.")
-        sup = {C.settings.supervisor_phone} | ({w.supervisor_phone} if w and w.supervisor_phone else set())
+        sup = supervisor_phones(w)
         for p in sup:
             send_sms(db, p, body, alert_pk=a.pk)
     db.commit()

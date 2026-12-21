@@ -81,3 +81,16 @@ def send_sms(db: Session, to: str, body: str, alert_pk: int | None = None) -> Al
     else:
         log.warning("[SMS console] to=%s body=%s", to, body)
     return d
+
+
+DEFAULT_DEVICE_KEYS = "SS-PN-001:dev-key-001,SS-PN-002:dev-key-002"
+
+
+def supervisor_phones(w) -> set[str]:
+    """Where a worker's supervisor alerts go, worked out at send time: always SUPERVISOR_PHONE, plus the
+    worker's own supervisor number if it is a real one (not empty, not a blocked demo/placeholder number)."""
+    phones = {settings.supervisor_phone}
+    own = (getattr(w, "supervisor_phone", None) or "").strip()
+    if own and not is_blocked(own):
+        phones.add(own)
+    return phones

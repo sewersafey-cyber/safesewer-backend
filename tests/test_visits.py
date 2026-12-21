@@ -162,3 +162,27 @@ def test_signup_block_and_db_recent():
             assert c.get(f"/api/v1/db/recent?table={t}").status_code == 200
         assert c.get("/api/v1/db/recent?table=staff_users").status_code == 422
         assert c.get("/api/v1/db/recent?table=workers", headers=WS).status_code == 403
+
+
+def test_admin_login_limit_security_check_and_supervisor_fallback(monkeypatch):
+    from app import main as M
+    from app.config import settings
+    M.ADMIN_FAIL_LIMIT.hits.clear()
+    with TestClient(app) as c:
+        for _ in range(10):
+            assert c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "bad"}).status_code == 401
+        assert c.post("/api/v1/auth/admin/login", json={"username": "admin", "password": "test-admin-pw"}).status_code == 429
+        M.ADMIN_FAIL_LIMIT.hits.clear()
+        admin_login(c)
+        sec = c.get("/api/v1/config/security").json()
+        assert sec["device_keys_default"] is True and sec["supervisor_phone_set"] is False
+        assert "dev-key" not in str(sec)
+        # worker with the old placeholder supervisor number follows SUPERVISOR_PHONE once it is set
+        monkeypatch.setattr(settings, "supervisor_phone", "+919555566666")
+        assert c.get("/api/v1/workers/W-001").json()["supervisor_phone"] == "+919555566666"
+        W = worker(c)
+        close_open(c, W)
+        c.post("/api/v1/emergency", headers=W, json={})
+        sos = [d for d in c.get("/api/v1/deliveries").json() if "SAFESEWER SOS" in d["body"]][0]
+        assert sos["to"] == "+919555566666"
+        assert c.get("/api/v1/config/security").json()["supervisor_phone_set"] is True

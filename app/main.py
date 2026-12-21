@@ -21,7 +21,7 @@ from .db import Base, SessionLocal, engine, get_db
 from .ingest import IngestError, ReadingIn, ingest
 from .models import (StaffUser, Alert, AlertDelivery, AuditLog, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading,
                      Score, SiteVisit, Task, VisitLocation, Worker, utcnow)
-from .notify import send_sms
+from .notify import DEFAULT_DEVICE_KEYS, is_blocked, send_sms, supervisor_phones
 from .seed import seed
 
 logging.basicConfig(level=logging.INFO)
@@ -103,6 +103,9 @@ async def lifespan(app: FastAPI):
         if settings.purge_simulated_on_start:
             from .cleanup import real_data_only
             real_data_only(db)
+    for k, bad in (("device_keys_default", True), ("supervisor_phone_set", False), ("app_secret_set", False)):
+        if security_status()[k] is bad:
+            logging.getLogger("safesewer").warning("SECURITY: %s=%s - set it in the Render environment", k, bad)
     tasks = [asyncio.create_task(offline_watch())]
     if settings.scores_every_s > 0:
         tasks.append(asyncio.create_task(scores_loop()))
@@ -154,6 +157,7 @@ class RateLimit:
 
 SIGNUP_LIMIT = RateLimit(5, 3600)       # sign-ups per IP per hour
 LOGIN_FAIL_LIMIT = RateLimit(10, 900)   # failed logins per phone per 15 min
+ADMIN_FAIL_LIMIT = RateLimit(10, 900)   # failed staff logins per username and per IP per 15 min
 
 
 def client_ip(request: Request) -> str:
@@ -447,7 +451,9 @@ def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db), user: P
 
 # ---------- workers, tasks, check-ins, emergency ----------
 def worker_out(w: Worker) -> dict:
-    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone,
+    own = (w.supervisor_phone or "").strip()
+    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang,
+            "supervisor_phone": own if own and not is_blocked(own) else settings.supervisor_phone,
             "active": w.active is not False, "source": w.source or "admin", "created_at": iso(w.created_at)}
 
 
@@ -502,7 +508,7 @@ def signup(body: SignupIn, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(409, "this phone number is already registered; log in instead")
     SIGNUP_LIMIT.hit(ip)
     w = Worker(id=_next_worker_id(db), name=body.name.strip(), phone=body.phone.strip(), lang=body.lang,
-               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(),
+               supervisor_phone=(body.supervisor_phone or "").strip(),
                pin_hash=hash_pin(body.pin), active=True, source="self_signup", created_at=utcnow())
     db.add(w)
     audit(db, w.id, "worker_signup", w.id, role="worker")
@@ -522,11 +528,18 @@ def staff_out(u: StaffUser) -> dict:
 
 
 @api.post("/auth/admin/login")
-def admin_login(body: AdminLoginIn, db: Session = Depends(get_db)):
+def admin_login(body: AdminLoginIn, request: Request, db: Session = Depends(get_db)):
     from .auth import check_password, make_role_token
-    u = db.scalar(select(StaffUser).where(StaffUser.username == body.username.strip().lower()))
+    name = body.username.strip().lower()
+    keys = (f"user:{name}", f"ip:{client_ip(request)}")
+    if any(ADMIN_FAIL_LIMIT.blocked(k) for k in keys):
+        raise HTTPException(429, "too many wrong tries; wait 15 minutes")
+    u = db.scalar(select(StaffUser).where(StaffUser.username == name))
     if not u or not check_password(body.password, u.password_hash):
+        for k in keys:
+            ADMIN_FAIL_LIMIT.hit(k)
         raise HTTPException(401, "wrong username or password")
+    ADMIN_FAIL_LIMIT.clear(keys[0])
     audit(db, u.id, "login", role=u.role)
     db.commit()
     return {"token": make_role_token(u.id, u.role), "user": staff_out(u)}
@@ -594,7 +607,7 @@ def create_worker(body: WorkerIn, db: Session = Depends(get_db), user: Principal
     if _phone_taken(db, body.phone):
         raise HTTPException(409, "another worker has this phone number")
     w = Worker(id=wid, name=body.name.strip(), phone=body.phone.strip(), lang=body.lang,
-               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(), pin_hash=hash_pin(body.pin),
+               supervisor_phone=(body.supervisor_phone or "").strip(), pin_hash=hash_pin(body.pin),
                active=True, source="admin", created_at=utcnow())
     db.add(w)
     audit(db, user.id, "worker_created", wid)
@@ -911,7 +924,7 @@ def emergency(body: EmergencyIn, db: Session = Depends(get_db), user: Principal 
     db.add(e)
     where = mh_id or (f"{lat:.5f},{lon:.5f}" if lat is not None else "UNKNOWN PLACE")
     body_txt = f"\U0001F6A8 SAFESEWER SOS: {w.name.upper()} ({w.id}, {w.phone}) NEEDS HELP AT {where}. CALL NOW."
-    phones = {w.supervisor_phone, settings.supervisor_phone} - {None, ""}
+    phones = supervisor_phones(w)
     statuses = [send_sms(db, p, body_txt).status for p in phones]
     audit(db, w.id, "emergency", mh_id or "", lat=lat, lon=lon)
     db.commit()
@@ -1072,6 +1085,7 @@ def sms_status(db: Session = Depends(get_db), user: Principal = Depends(staff)):
     return {"provider": settings.sms_provider, "ready": _provider_ready(),
             "gateway_url_set": bool(settings.sms_gateway_url), "user_set": bool(settings.sms_gateway_user),
             "pass_set": bool(settings.sms_gateway_pass), "fast2sms_key_set": bool(settings.fast2sms_api_key),
+            "supervisor_phone_set": not is_blocked(settings.supervisor_phone),
             "last_delivery": {"status": last.status, "at": iso(last.created_at), "error": last.error} if last else None}
 
 
@@ -1113,6 +1127,20 @@ def db_recent(table: str, limit: int = 50, db: Session = Depends(get_db), user: 
         out.append(row)
     return {"table": model.__tablename__ if table != "sms_deliveries" else "alert_deliveries",
             "columns": cols, "rows": out}
+
+
+def security_status() -> dict:
+    from .notify import _provider_ready
+    return {"device_keys_default": settings.device_keys.replace(" ", "") == DEFAULT_DEVICE_KEYS,
+            "sms_provider": settings.sms_provider, "sms_ready": _provider_ready(),
+            "supervisor_phone_set": not is_blocked(settings.supervisor_phone),
+            "app_secret_set": bool(settings.app_secret), "admin_password_set": bool(settings.admin_password)}
+
+
+@api.get("/config/security")
+def config_security(user: Principal = Depends(staff)):
+    """Which settings are still demo defaults. Never returns the values themselves."""
+    return security_status()
 
 
 @api.get("/deliveries")
