@@ -36,7 +36,7 @@ def open_visits(db: Session, manhole_id: str) -> list[SiteVisit]:
 
 def cleaner_alert_text(a: Alert) -> str:
     what = PLAIN.get(a.type, a.type.replace("_", " ").upper())
-    return f"\u26a0 SAFESEWER {a.level.upper()} - {a.manhole_id}: {what}. DO NOT GO DOWN. CALL SUPERVISOR."
+    return f"\u26a0 SAFESEWER {a.level.upper()} - {a.manhole_id}: {what}. IF INSIDE, GET OUT NOW. DO NOT GO DOWN. CALL SUPERVISOR."
 
 
 def cleaner_clear_text(manhole_id: str) -> str:
