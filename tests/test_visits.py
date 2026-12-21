@@ -118,3 +118,47 @@ def test_location_trail_sms_status_and_worker_admin(monkeypatch):
         monkeypatch.setattr(settings, "sms_provider", "android")
         monkeypatch.setattr(settings, "sms_gateway_url", "http://gateway.invalid/message")
         assert c.post("/api/v1/workers/W-001/test-sms").json()["status"] == "blocked_demo_number"
+
+
+def test_signup_block_and_db_recent():
+    from app import main as M
+    M.SIGNUP_LIMIT.hits.clear()
+    with TestClient(app) as c:
+        admin_login(c)
+        r = c.post("/api/v1/auth/signup", json={"name": "Self Cleaner", "phone": "+91 92222 33333", "pin": "2468",
+                                                "lang": "hi"})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        wid = body["worker"]["id"]
+        assert body["token"] and body["worker"]["source"] == "self_signup" and body["worker"]["created_at"]
+        assert any("NEW CLEANER SIGNED UP - SELF CLEANER" in d["body"] for d in c.get("/api/v1/deliveries").json())
+        assert c.post("/api/v1/auth/signup", json={"name": "Again", "phone": "9222233333", "pin": "1111"}).status_code == 409
+        assert c.post("/api/v1/auth/signup", json={"name": "Bad", "phone": "9333344444", "pin": "12"}).status_code == 422
+        WS = {"Authorization": f"Bearer {body['token']}"}
+        assert c.get("/api/v1/auth/me", headers=WS).json()["id"] == wid
+        assert any(w["id"] == wid and w["source"] == "self_signup" for w in c.get("/api/v1/workers").json())
+        # admin blocks the fake sign-up: login and old token both refused
+        assert c.patch(f"/api/v1/workers/{wid}", json={"active": False}).json()["active"] is False
+        assert c.post("/api/v1/auth/login", json={"phone": "9222233333", "pin": "2468"}).status_code == 403
+        assert c.get("/api/v1/auth/me", headers=WS).status_code == 403
+        c.patch(f"/api/v1/workers/{wid}", json={"active": True})
+        assert c.post("/api/v1/auth/login", json={"phone": "9222233333", "pin": "2468"}).status_code == 200
+        # sign-up rate limit per IP
+        for i in range(10):
+            last = c.post("/api/v1/auth/signup", json={"name": f"S{i}", "phone": f"95555000{i:02d}", "pin": "1234"})
+        assert last.status_code == 429
+        # failed login limit per phone
+        for _ in range(10):
+            c.post("/api/v1/auth/login", json={"phone": "9222233333", "pin": "0000"})
+        assert c.post("/api/v1/auth/login", json={"phone": "9222233333", "pin": "2468"}).status_code == 429
+        M.LOGIN_FAIL_LIMIT.hits.clear()
+        # database page
+        w = c.get("/api/v1/db/recent?table=workers").json()
+        assert "pin_hash" not in w["columns"] and "push_token" not in w["columns"] and w["rows"]
+        c.post("/api/v1/sms/test", json={"to": "+919444455555"})
+        d = c.get("/api/v1/db/recent?table=sms_deliveries&limit=5").json()
+        assert d["table"] == "alert_deliveries" and "9444455555" not in str(d["rows"])
+        for t in ("site_visits", "visit_locations", "emergencies", "alerts", "audit", "sensor_readings"):
+            assert c.get(f"/api/v1/db/recent?table={t}").status_code == 200
+        assert c.get("/api/v1/db/recent?table=staff_users").status_code == 422
+        assert c.get("/api/v1/db/recent?table=workers", headers=WS).status_code == 403

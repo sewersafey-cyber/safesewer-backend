@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -47,7 +47,8 @@ def _add_missing_columns():
     """Tiny migration for databases created before a column existed."""
     from sqlalchemy import inspect, text
     wanted = {
-        "workers": [("pin_hash", "VARCHAR(200)")],
+        "workers": [("pin_hash", "VARCHAR(200)"), ("active", "BOOLEAN"), ("source", "VARCHAR(20)"),
+                    ("created_at", "TIMESTAMP")],
         "sensor_readings": [("relayed_by", "VARCHAR(20)"), ("lora_rssi_dbm", "INTEGER"), ("lora_snr_db", "FLOAT"),
                             ("health", "JSON")],
         "devices": [("health", "JSON"), ("health_at", "TIMESTAMP")],
@@ -63,6 +64,8 @@ def _add_missing_columns():
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {typ}"))
     with SessionLocal() as db:
         _ensure_admin(db)
+        BLOCKED_WORKERS.clear()
+        BLOCKED_WORKERS.update(db.scalars(select(Worker.id).where(Worker.active.is_(False))).all())
         w = db.get(Worker, "W-001")
         if w and not w.pin_hash:
             from .auth import hash_pin
@@ -123,13 +126,50 @@ class Principal(BaseModel):
         return self.role in ("admin", "supervisor", "service")
 
 
+BLOCKED_WORKERS: set[str] = set()  # loaded at startup, updated on PATCH /workers
+
+
+class RateLimit:
+    """Small in-memory sliding-window limiter (one Render instance)."""
+    def __init__(self, max_hits: int, window_s: int):
+        self.max, self.window, self.hits = max_hits, window_s, {}
+
+    def _recent(self, key: str) -> list[float]:
+        import time
+        now = time.time()
+        lst = [t for t in self.hits.get(key, []) if now - t < self.window]
+        self.hits[key] = lst
+        return lst
+
+    def blocked(self, key: str) -> bool:
+        return len(self._recent(key)) >= self.max
+
+    def hit(self, key: str) -> None:
+        import time
+        self._recent(key).append(time.time())
+
+    def clear(self, key: str) -> None:
+        self.hits.pop(key, None)
+
+
+SIGNUP_LIMIT = RateLimit(5, 3600)       # sign-ups per IP per hour
+LOGIN_FAIL_LIMIT = RateLimit(10, 900)   # failed logins per phone per 15 min
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "")
+    return fwd.split(",")[0].strip() or (request.client.host if request.client else "?")
+
+
 def current(authorization: str | None = Header(None)) -> Principal:
-    """401 if no/invalid token."""
+    """401 if no/invalid token. 403 for a worker blocked by an admin."""
     from .auth import read_role_token
     tok = (authorization or "").removeprefix("Bearer ").strip()
     got = read_role_token(tok) if tok else None
     if not got:
         raise HTTPException(401, "login required", headers={"WWW-Authenticate": "Bearer"})
+    if got[1] == "worker" and got[0] in BLOCKED_WORKERS:
+        raise HTTPException(403, "this account is blocked; ask your supervisor")
     return Principal(id=got[0], role=got[1])
 
 
@@ -407,7 +447,8 @@ def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db), user: P
 
 # ---------- workers, tasks, check-ins, emergency ----------
 def worker_out(w: Worker) -> dict:
-    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone}
+    return {"id": w.id, "name": w.name, "phone": w.phone, "lang": w.lang, "supervisor_phone": w.supervisor_phone,
+            "active": w.active is not False, "source": w.source or "admin", "created_at": iso(w.created_at)}
 
 
 class LoginIn(BaseModel):
@@ -419,10 +460,54 @@ class LoginIn(BaseModel):
 def login(body: LoginIn, db: Session = Depends(get_db)):
     from .auth import check_pin, make_token, normalize_phone
     phone = normalize_phone(body.phone)
+    if LOGIN_FAIL_LIMIT.blocked(phone):
+        raise HTTPException(429, "too many wrong tries; wait 15 minutes")
     w = next((w for w in db.scalars(select(Worker)).all() if normalize_phone(w.phone) == phone), None)
     if not w or not check_pin(body.pin, w.pin_hash):
+        LOGIN_FAIL_LIMIT.hit(phone)
         raise HTTPException(401, "wrong phone or PIN")
+    if w.active is False:
+        raise HTTPException(403, "this account is blocked; ask your supervisor")
+    LOGIN_FAIL_LIMIT.clear(phone)
     audit(db, w.id, "login", role="worker")
+    db.commit()
+    return {"token": make_token(w.id), "worker": worker_out(w)}
+
+
+class SignupIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    phone: str = Field(min_length=10, max_length=20)
+    pin: str = Field(pattern=r"^\d{4,6}$")
+    lang: Literal["mr", "hi", "en"] = "mr"
+    supervisor_phone: str | None = None
+
+
+def _next_worker_id(db: Session) -> str:
+    n = 1
+    while db.get(Worker, f"W-{n:03d}"):
+        n += 1
+    return f"W-{n:03d}"
+
+
+@api.post("/auth/signup")
+def signup(body: SignupIn, request: Request, db: Session = Depends(get_db)):
+    """Cleaner creates their own account in the app (no token). Admin can block it later."""
+    from .auth import hash_pin, make_token, normalize_phone
+    ip = client_ip(request)
+    if SIGNUP_LIMIT.blocked(ip):
+        raise HTTPException(429, "too many sign-ups from this network; try again later")
+    if len(normalize_phone(body.phone)) != 10:
+        raise HTTPException(422, "enter a 10-digit mobile number")
+    if _phone_taken(db, body.phone):
+        raise HTTPException(409, "this phone number is already registered; log in instead")
+    SIGNUP_LIMIT.hit(ip)
+    w = Worker(id=_next_worker_id(db), name=body.name.strip(), phone=body.phone.strip(), lang=body.lang,
+               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(),
+               pin_hash=hash_pin(body.pin), active=True, source="self_signup", created_at=utcnow())
+    db.add(w)
+    audit(db, w.id, "worker_signup", w.id, role="worker")
+    send_sms(db, settings.supervisor_phone,
+             f"SAFESEWER: NEW CLEANER SIGNED UP - {w.name.upper()} ({w.id}, {w.phone}). BLOCK IN DASHBOARD IF UNKNOWN.")
     db.commit()
     return {"token": make_token(w.id), "worker": worker_out(w)}
 
@@ -491,6 +576,7 @@ class WorkerPatch(BaseModel):
     pin: str | None = Field(default=None, pattern=r"^\d{4,6}$")
     lang: Literal["mr", "hi", "en"] | None = None
     supervisor_phone: str | None = None
+    active: bool | None = None
 
 
 def _phone_taken(db: Session, phone: str, except_id: str | None = None) -> bool:
@@ -502,18 +588,14 @@ def _phone_taken(db: Session, phone: str, except_id: str | None = None) -> bool:
 @api.post("/workers")
 def create_worker(body: WorkerIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
     from .auth import hash_pin
-    wid = body.id
-    if not wid:
-        n = 1
-        while db.get(Worker, f"W-{n:03d}"):
-            n += 1
-        wid = f"W-{n:03d}"
+    wid = body.id or _next_worker_id(db)
     if db.get(Worker, wid):
         raise HTTPException(409, "worker id already exists")
     if _phone_taken(db, body.phone):
         raise HTTPException(409, "another worker has this phone number")
     w = Worker(id=wid, name=body.name.strip(), phone=body.phone.strip(), lang=body.lang,
-               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(), pin_hash=hash_pin(body.pin))
+               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(), pin_hash=hash_pin(body.pin),
+               active=True, source="admin", created_at=utcnow())
     db.add(w)
     audit(db, user.id, "worker_created", wid)
     db.commit()
@@ -537,6 +619,10 @@ def patch_worker(worker_id: str, body: WorkerPatch, db: Session = Depends(get_db
     if body.pin:
         w.pin_hash = hash_pin(body.pin)
         changed.append("pin")
+    if body.active is not None:
+        w.active = body.active
+        (BLOCKED_WORKERS.discard if body.active else BLOCKED_WORKERS.add)(w.id)
+        changed.append("active")
     audit(db, user.id, "worker_updated", w.id, fields=changed)  # never the PIN itself
     db.commit()
     return worker_out(w)
@@ -987,6 +1073,46 @@ def sms_status(db: Session = Depends(get_db), user: Principal = Depends(staff)):
             "gateway_url_set": bool(settings.sms_gateway_url), "user_set": bool(settings.sms_gateway_user),
             "pass_set": bool(settings.sms_gateway_pass), "fast2sms_key_set": bool(settings.fast2sms_api_key),
             "last_delivery": {"status": last.status, "at": iso(last.created_at), "error": last.error} if last else None}
+
+
+DB_TABLES = {"site_visits": (SiteVisit, "id"), "visit_locations": (VisitLocation, "id"),
+             "emergencies": (Emergency, "id"), "sms_deliveries": (AlertDelivery, "id"), "workers": (Worker, "created_at"),
+             "alerts": (Alert, "pk"), "audit": (AuditLog, "id"), "sensor_readings": (Reading, "ts")}
+DB_HIDDEN = {"workers": {"pin_hash", "push_token"}}
+
+
+def mask_phone(p):
+    d = "".join(c for c in str(p or "") if c.isdigit())
+    return p if len(d) < 6 else f"{p[:3]}{'*' * max(0, len(p) - 6)}{p[-3:]}"
+
+
+@api.get("/db/recent")
+def db_recent(table: str, limit: int = 50, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    """Newest stored rows of one table, columns as in the database (for the dashboard's Database page).
+    Never returns PIN hashes or push tokens; SMS phone numbers are masked."""
+    if table not in DB_TABLES:
+        raise HTTPException(422, f"table must be one of {sorted(DB_TABLES)}")
+    model, order = DB_TABLES[table]
+    cols = [c.name for c in model.__table__.columns if c.name not in DB_HIDDEN.get(table, set())]
+    col = getattr(model, order)
+    rows = db.scalars(select(model).order_by(col.desc().nulls_last() if hasattr(col, "desc") else col)
+                      .limit(min(max(limit, 1), 200))).all()
+    out = []
+    for r in rows:
+        row = {}
+        for c in cols:
+            v = getattr(r, c)
+            if isinstance(v, datetime):
+                v = iso(v)
+            if table == "sms_deliveries" and c == "to":
+                v = mask_phone(v)
+            if table == "sms_deliveries" and c == "body" and v:
+                import re
+                v = re.sub(r"\+?\d[\d ]{8,14}\d", lambda m: mask_phone(m.group(0)), v)
+            row[c] = v
+        out.append(row)
+    return {"table": model.__tablename__ if table != "sms_deliveries" else "alert_deliveries",
+            "columns": cols, "rows": out}
 
 
 @api.get("/deliveries")

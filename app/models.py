@@ -115,6 +115,9 @@ class Worker(Base):
     pin_hash: Mapped[str | None] = mapped_column(String(200), nullable=True)  # pbkdf2, never the plain PIN
     push_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     push_provider: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    active: Mapped[bool | None] = mapped_column(Boolean, default=True, nullable=True)  # False = blocked by admin
+    source: Mapped[str | None] = mapped_column(String(20), default="admin", nullable=True)  # admin / self_signup / seed
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, nullable=True)
 
 
 class StaffUser(Base):
