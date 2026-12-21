@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     sms_gateway_user: str = ""
     sms_gateway_pass: str = ""
     supervisor_phone: str = "+910000000000"
+    # Never really SMS these (seeded demo numbers that may belong to strangers). Digits, comma separated.
+    sms_blocked_numbers: str = "919876543210,910000000000"
     # Real nodes send once every 10 min, so "offline" = no reading for 25 min (2.5 cycles)
     offline_after_s: int = 1500
     # One-time clean-up at start: delete old simulated data and the demo-only manholes MH-PN-003/004

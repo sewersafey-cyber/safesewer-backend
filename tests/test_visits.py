@@ -84,3 +84,37 @@ def test_sms_to_cleaner_on_site_and_sos_uses_visit():
         assert em["worker_name"] and em["manhole_id"] == "MH-PN-002"
         assert any("SAFESEWER SOS" in d["body"] for d in c.get("/api/v1/deliveries").json())
         c.post(f"/api/v1/checkins/{r['visit_id']}/checkout", headers=W)
+
+
+def test_location_trail_sms_status_and_worker_admin(monkeypatch):
+    from app.config import settings
+    with TestClient(app) as c:
+        admin_login(c)
+        W = worker(c)
+        close_open(c, W)
+        c.patch("/api/v1/manholes/MH-PN-001", json={"lat": 18.5, "lon": 73.8})
+        v = c.post("/api/v1/checkins", headers=W, json={"manhole_id": "MH-PN-001"}).json()
+        url = f"/api/v1/site-visits/{v['visit_id']}/location"
+        r = c.post(url, headers=W, json={"lat": 18.5009, "lon": 73.8, "accuracy_m": 30, "source": "network"}).json()
+        assert r["stored"] and 90 < r["distance_m"] < 110 and r["last_accuracy_m"] == 30
+        assert c.post(url, headers=W, json={"lat": 18.6, "lon": 73.8}).json()["stored"] is False  # < 15 s
+        trail = c.get(f"/api/v1/site-visits/{v['visit_id']}/locations").json()
+        assert len(trail) == 1 and trail[0]["source"] == "network"
+        assert c.get(f"/api/v1/site-visits/{v['visit_id']}/locations", headers=W).status_code == 403
+        c.post(f"/api/v1/checkins/{v['visit_id']}/checkout", headers=W)
+        assert c.post(url, headers=W, json={"lat": 18.5, "lon": 73.8}).status_code == 409
+
+        st = c.get("/api/v1/sms/status").json()
+        assert st["provider"] == "console" and st["ready"] is False and "gateway_url" not in st
+
+        nw = c.post("/api/v1/workers", json={"name": "Test Cleaner", "phone": "+91 91111 22222", "pin": "4321"}).json()
+        assert nw["id"].startswith("W-") and "pin" not in nw and "pin_hash" not in nw
+        assert c.post("/api/v1/workers", json={"name": "Dup", "phone": "9111122222", "pin": "1111"}).status_code == 409
+        assert c.post("/api/v1/auth/login", json={"phone": "9111122222", "pin": "4321"}).status_code == 200
+        c.patch(f"/api/v1/workers/{nw['id']}", json={"pin": "9999", "name": "Renamed"})
+        assert c.post("/api/v1/auth/login", json={"phone": "9111122222", "pin": "9999"}).json()["worker"]["name"] == "Renamed"
+        assert c.post("/api/v1/workers", headers=W, json={"name": "x", "phone": "9000000001", "pin": "1111"}).status_code == 403
+        # the seeded demo number never gets a real SMS, even when a provider is set up
+        monkeypatch.setattr(settings, "sms_provider", "android")
+        monkeypatch.setattr(settings, "sms_gateway_url", "http://gateway.invalid/message")
+        assert c.post("/api/v1/workers/W-001/test-sms").json()["status"] == "blocked_demo_number"

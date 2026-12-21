@@ -57,10 +57,17 @@ def _send(delivery_id: int, to: str, body: str) -> None:
             db.commit()
 
 
+def is_blocked(to: str) -> bool:
+    digits = "".join(c for c in (to or "") if c.isdigit())
+    blocked = [b.strip() for b in settings.sms_blocked_numbers.split(",") if b.strip()]
+    return not digits or any(digits[-10:] == b[-10:] for b in blocked)
+
+
 def send_sms(db: Session, to: str, body: str, alert_pk: int | None = None) -> AlertDelivery:
-    real = _provider_ready()
+    blocked = is_blocked(to)
+    real = _provider_ready() and not blocked
     d = AlertDelivery(alert_pk=alert_pk, channel="sms", to=to, body=body,
-                      status="queued" if real else "logged_only")
+                      status="queued" if real else ("blocked_demo_number" if blocked else "logged_only"))
     db.add(d)
     db.flush()
     if real:

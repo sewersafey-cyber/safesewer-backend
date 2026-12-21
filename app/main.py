@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -20,7 +20,7 @@ from .config import SAFETY_FOOTER, settings
 from .db import Base, SessionLocal, engine, get_db
 from .ingest import IngestError, ReadingIn, ingest
 from .models import (StaffUser, Alert, AlertDelivery, AuditLog, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading,
-                     Score, SiteVisit, Task, Worker, utcnow)
+                     Score, SiteVisit, Task, VisitLocation, Worker, utcnow)
 from .notify import send_sms
 from .seed import seed
 
@@ -51,6 +51,8 @@ def _add_missing_columns():
         "sensor_readings": [("relayed_by", "VARCHAR(20)"), ("lora_rssi_dbm", "INTEGER"), ("lora_snr_db", "FLOAT"),
                             ("health", "JSON")],
         "devices": [("health", "JSON"), ("health_at", "TIMESTAMP")],
+        "site_visits": [("last_lat", "FLOAT"), ("last_lon", "FLOAT"), ("last_accuracy_m", "FLOAT"),
+                        ("last_location_at", "TIMESTAMP")],
     }
     insp = inspect(engine)
     for table, cols in wanted.items():
@@ -474,6 +476,83 @@ def get_worker(worker_id: str, db: Session = Depends(get_db), user: Principal = 
     return worker_out(w)
 
 
+class WorkerIn(BaseModel):
+    id: str | None = Field(default=None, pattern=r"^W-\d{3,5}$")
+    name: str = Field(min_length=1, max_length=100)
+    phone: str = Field(min_length=10, max_length=20)
+    pin: str = Field(pattern=r"^\d{4,6}$")
+    lang: Literal["mr", "hi", "en"] = "mr"
+    supervisor_phone: str | None = None
+
+
+class WorkerPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    phone: str | None = Field(default=None, min_length=10, max_length=20)
+    pin: str | None = Field(default=None, pattern=r"^\d{4,6}$")
+    lang: Literal["mr", "hi", "en"] | None = None
+    supervisor_phone: str | None = None
+
+
+def _phone_taken(db: Session, phone: str, except_id: str | None = None) -> bool:
+    from .auth import normalize_phone
+    n = normalize_phone(phone)
+    return any(normalize_phone(w.phone) == n and w.id != except_id for w in db.scalars(select(Worker)).all())
+
+
+@api.post("/workers")
+def create_worker(body: WorkerIn, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    from .auth import hash_pin
+    wid = body.id
+    if not wid:
+        n = 1
+        while db.get(Worker, f"W-{n:03d}"):
+            n += 1
+        wid = f"W-{n:03d}"
+    if db.get(Worker, wid):
+        raise HTTPException(409, "worker id already exists")
+    if _phone_taken(db, body.phone):
+        raise HTTPException(409, "another worker has this phone number")
+    w = Worker(id=wid, name=body.name.strip(), phone=body.phone.strip(), lang=body.lang,
+               supervisor_phone=(body.supervisor_phone or settings.supervisor_phone).strip(), pin_hash=hash_pin(body.pin))
+    db.add(w)
+    audit(db, user.id, "worker_created", wid)
+    db.commit()
+    return worker_out(w)
+
+
+@api.patch("/workers/{worker_id}")
+def patch_worker(worker_id: str, body: WorkerPatch, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    from .auth import hash_pin
+    w = db.get(Worker, worker_id)
+    if not w:
+        raise HTTPException(404, "unknown worker")
+    if body.phone and _phone_taken(db, body.phone, except_id=w.id):
+        raise HTTPException(409, "another worker has this phone number")
+    changed = []
+    for f in ("name", "phone", "lang", "supervisor_phone"):
+        val = getattr(body, f)
+        if val is not None:
+            setattr(w, f, val.strip() if isinstance(val, str) else val)
+            changed.append(f)
+    if body.pin:
+        w.pin_hash = hash_pin(body.pin)
+        changed.append("pin")
+    audit(db, user.id, "worker_updated", w.id, fields=changed)  # never the PIN itself
+    db.commit()
+    return worker_out(w)
+
+
+@api.post("/workers/{worker_id}/test-sms")
+def worker_test_sms(worker_id: str, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    w = db.get(Worker, worker_id)
+    if not w:
+        raise HTTPException(404, "unknown worker")
+    d = send_sms(db, w.phone, f"SAFESEWER TEST: this number will get danger alerts for {w.name}.")
+    audit(db, user.id, "worker_test_sms", w.id)
+    db.commit()
+    return {"id": d.id, "to": d.to, "status": d.status, "body": d.body}
+
+
 class PushIn(BaseModel):
     push_token: str
     provider: Literal["fcm"] = "fcm"
@@ -580,12 +659,26 @@ def visit_out(db: Session, v: SiteVisit, with_manhole: bool = True) -> dict:
          "checkin_at": iso(v.checkin_at), "checkin_lat": v.checkin_lat, "checkin_lon": v.checkin_lon,
          "expected_out_at": iso(v.expected_out_at), "checkout_at": iso(v.checkout_at), "status": v.status,
          "minutes_on_site": max(0, int((end - v.checkin_at).total_seconds() // 60)),
-         "source": v.source, "created_offline": v.created_offline}
-    if with_manhole and (mh := db.get(Manhole, v.manhole_id)):
+         "source": v.source, "created_offline": v.created_offline,
+         "last_lat": v.last_lat, "last_lon": v.last_lon, "last_accuracy_m": v.last_accuracy_m,
+         "last_location_at": iso(v.last_location_at), "distance_m": None}
+    mh = db.get(Manhole, v.manhole_id)
+    if mh and mh.lat is not None and v.last_lat is not None:
+        d["distance_m"] = round(distance_m(mh.lat, mh.lon, v.last_lat, v.last_lon), 1)
+    if with_manhole and mh:
         m = manhole_out(db, mh, for_worker=True)
         d["manhole"] = {"name": m["name"], "status": m["status"], "lat": m["lat"], "lon": m["lon"],
                         "open_alerts": m["open_alerts"], "latest": m["latest"]}
     return d
+
+
+def distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
 
 
 def _open_visit(db: Session, worker_id: str) -> SiteVisit | None:
@@ -656,6 +749,39 @@ def my_visit(db: Session = Depends(get_db), user: Principal = Depends(current)):
         return {"visit": None}
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == v.manhole_id, Alert.status != "closed")).all()
     return {"visit": visit_out(db, v), "open_alerts": [alert_out(a) for a in open_alerts]}
+
+
+class LocationIn(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    accuracy_m: float | None = Field(default=None, ge=0)
+    ts: datetime | None = None
+    source: Literal["gps", "network", "last_known"] = "gps"
+
+
+@api.post("/site-visits/{visit_id}/location")
+def post_location(visit_id: int, body: LocationIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
+    v = db.get(SiteVisit, visit_id)
+    if not v or v.worker_id != user.id:
+        raise HTTPException(404, "unknown visit")
+    if v.status not in visits.OPEN:
+        raise HTTPException(409, "visit is closed")
+    at = min(to_naive_utc(body.ts) or utcnow(), utcnow())
+    if v.last_location_at and (at - v.last_location_at).total_seconds() < 15:
+        return {"ok": True, "stored": False, **visit_out(db, v, with_manhole=False)}  # at most one point / 15 s
+    db.add(VisitLocation(visit_id=v.id, ts=at, lat=body.lat, lon=body.lon, accuracy_m=body.accuracy_m,
+                         source=body.source))
+    v.last_lat, v.last_lon, v.last_accuracy_m, v.last_location_at = body.lat, body.lon, body.accuracy_m, at
+    db.commit()
+    return {"ok": True, "stored": True, **visit_out(db, v, with_manhole=False)}
+
+
+@api.get("/site-visits/{visit_id}/locations")
+def visit_locations(visit_id: int, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    if not db.get(SiteVisit, visit_id):
+        raise HTTPException(404, "unknown visit")
+    pts = db.scalars(select(VisitLocation).where(VisitLocation.visit_id == visit_id).order_by(VisitLocation.ts)).all()
+    return [{"ts": iso(p.ts), "lat": p.lat, "lon": p.lon, "accuracy_m": p.accuracy_m, "source": p.source} for p in pts]
 
 
 @api.get("/site-visits")
@@ -850,6 +976,17 @@ def sms_test(body: SmsTestIn = Body(default_factory=SmsTestIn), db: Session = De
     audit(db, user.id, "sms_test", d.to)
     db.commit()
     return {"ok": True, "delivery_id": d.id, "status": d.status, "provider": settings.sms_provider}
+
+
+@api.get("/sms/status")
+def sms_status(db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    """Is real SMS configured? Never returns the URL, user name or password themselves."""
+    from .notify import _provider_ready
+    last = db.scalar(select(AlertDelivery).where(AlertDelivery.channel == "sms").order_by(AlertDelivery.id.desc()).limit(1))
+    return {"provider": settings.sms_provider, "ready": _provider_ready(),
+            "gateway_url_set": bool(settings.sms_gateway_url), "user_set": bool(settings.sms_gateway_user),
+            "pass_set": bool(settings.sms_gateway_pass), "fast2sms_key_set": bool(settings.fast2sms_api_key),
+            "last_delivery": {"status": last.status, "at": iso(last.created_at), "error": last.error} if last else None}
 
 
 @api.get("/deliveries")

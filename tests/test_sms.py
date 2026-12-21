@@ -23,7 +23,7 @@ def test_fast2sms_path(monkeypatch):
     monkeypatch.setattr(notify.httpx, "post", lambda url, **kw: sent.append(kw["json"]) or FakeResp())
     with TestClient(app) as c:
         admin_login(c)
-        r = c.post("/api/v1/sms/test", json={"to": "+91 98765 43210"}).json()
+        r = c.post("/api/v1/sms/test", json={"to": "+91 91234 56789"}).json()
         assert r["status"] == "queued"
         for _ in range(50):
             d = next(x for x in c.get("/api/v1/deliveries").json() if "test message" in x["body"])
@@ -31,7 +31,7 @@ def test_fast2sms_path(monkeypatch):
                 break
             time.sleep(0.1)
         assert d["status"] == "sent"
-        assert sent[0]["numbers"] == "9876543210" and sent[0]["route"] == "q"
+        assert sent[0]["numbers"] == "9123456789" and sent[0]["route"] == "q"
 
 
 def test_android_gateway_path(monkeypatch):
@@ -46,12 +46,12 @@ def test_android_gateway_path(monkeypatch):
     monkeypatch.setattr(notify.httpx, "post", lambda url, **kw: sent.append((url, kw)) or R())
     with TestClient(app) as c:
         admin_login(c)
-        assert c.post("/api/v1/sms/test", json={"to": "9876543210"}).json()["status"] == "queued"
+        assert c.post("/api/v1/sms/test", json={"to": "9123456789"}).json()["status"] == "queued"
         for _ in range(50):
-            d = next(x for x in c.get("/api/v1/deliveries").json() if "test message" in x["body"] and x["to"] == "9876543210")
+            d = next(x for x in c.get("/api/v1/deliveries").json() if "test message" in x["body"] and x["to"] == "9123456789")
             if d["status"] != "queued":
                 break
             time.sleep(0.1)
         assert d["status"] == "sent"
         url, kw = sent[0]
-        assert kw["json"]["phoneNumbers"] == ["+919876543210"] and "text" in kw["json"]["textMessage"]
+        assert kw["json"]["phoneNumbers"] == ["+919123456789"] and "text" in kw["json"]["textMessage"]

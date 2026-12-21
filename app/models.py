@@ -199,4 +199,20 @@ class SiteVisit(Base):
     source: Mapped[str] = mapped_column(String(10), default="qr")  # qr / manual
     created_offline: Mapped[bool] = mapped_column(Boolean, default=False)
     overdue_alert_pk: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_location_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class VisitLocation(Base):
+    """Phone location trail during a site visit (GPS, network or last known)."""
+    __tablename__ = "visit_locations"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    visit_id: Mapped[int] = mapped_column(ForeignKey("site_visits.id"), index=True)
+    ts: Mapped[datetime] = mapped_column(DateTime)
+    lat: Mapped[float] = mapped_column(Float)
+    lon: Mapped[float] = mapped_column(Float)
+    accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(12), default="gps")  # gps / network / last_known
