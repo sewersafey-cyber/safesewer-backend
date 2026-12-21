@@ -10,7 +10,7 @@ import logging
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.orm import Session
 
-from .models import (Alert, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading, Score, Task)
+from .models import (Alert, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading, Score, SiteVisit, Task)
 from .seed import NODES, REAL_MANHOLES
 
 log = logging.getLogger("safesewer.cleanup")
@@ -31,6 +31,7 @@ def real_data_only(db: Session) -> dict:
         run("methane_events", delete(MethaneEvent).where(MethaneEvent.manhole_id.in_(extra)))
         run("scores", delete(Score).where(Score.manhole_id.in_(extra)))
         run("checkins", delete(Checkin).where(Checkin.manhole_id.in_(extra)))
+        run("site_visits", delete(SiteVisit).where(SiteVisit.manhole_id.in_(extra)))
         run("tasks", delete(Task).where(Task.manhole_id.in_(extra)))
         run("emergencies", update(Emergency).where(Emergency.manhole_id.in_(extra)).values(manhole_id=None))
         run("devices", delete(Device).where(Device.manhole_id.in_(extra)))

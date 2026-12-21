@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from . import config as C
 from .models import Alert, Manhole, MethaneEvent, Reading, Worker, utcnow
 from .notify import send_sms
+from . import visits
 
 GASES = ("mq136", "mq7", "mq4")
 
@@ -98,7 +99,7 @@ def apply(db: Session, r: Reading, mh: Manhole) -> list[Alert]:
     current = evaluate(db, r, mh)
     current_types = {c[0] for c in current}
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == mh.id, Alert.status != "closed",
-                                                 Alert.type != "device_offline")).all()
+                                                 Alert.type.notin_(("device_offline", "worker_overdue")))).all()
     open_by_type = {a.type: a for a in open_alerts}
 
     new: list[Alert] = []
@@ -116,21 +117,28 @@ def apply(db: Session, r: Reading, mh: Manhole) -> list[Alert]:
         if lvl in ("warning", "danger"):
             notify_alert(db, a, mh)
 
+    closed_any = False
     for t, a in open_by_type.items():
         if t not in current_types:
             a.status, a.closed_at = "closed", utcnow()
+            closed_any = closed_any or a.level in ("warning", "danger")
+    visits.all_clear_if_needed(db, mh.id, closed_any)
 
     track_methane(db, r, mh)
     return new
 
 
 def notify_alert(db: Session, a: Alert, mh: Manhole) -> None:
-    body = message_for(a, mh)
+    """Supervisor gets the full message. Cleaners checked in at this manhole get a short plain one.
+    On danger, other cleaners get the full message too."""
+    on_site = visits.on_site_phones(db, mh.id)
+    for p in on_site:
+        send_sms(db, p, visits.cleaner_alert_text(a), alert_pk=a.pk)
     phones = {C.settings.supervisor_phone}
     if a.level == "danger":
         phones |= {w.phone for w in db.scalars(select(Worker)).all()}
-    for p in phones:
-        send_sms(db, p, body, alert_pk=a.pk)
+    for p in phones - on_site:
+        send_sms(db, p, message_for(a, mh), alert_pk=a.pk)
 
 
 def track_methane(db: Session, r: Reading, mh: Manhole) -> None:
@@ -166,4 +174,5 @@ def check_offline(db: Session) -> None:
             notify_alert(db, a, db.get(Manhole, d.manhole_id))
         elif not offline and open_a:
             open_a.status, open_a.closed_at = "closed", now
+            visits.all_clear_if_needed(db, d.manhole_id, True)
     db.commit()

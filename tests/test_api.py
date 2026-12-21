@@ -64,6 +64,7 @@ def test_flow():
                                               "task_id": "TK-0001"}).json()
         assert "not permission to enter" in ci["note"]
         assert c.post("/api/v1/emergency", json={"worker_id": "W-001"}).json()["sms_status"] == "logged_only"
+        assert c.post(f"/api/v1/checkins/{ci['visit_id']}/checkout").json()["status"] == "out"
 
         assert c.get("/api/v1/methane/events").json()["events"] == []
         assert c.get("/api/v1/suggestions", params={"manhole_id": "MH-PN-001"}).json()["suggestions"]

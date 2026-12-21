@@ -14,13 +14,13 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import analytics, rules
+from . import analytics, rules, visits
 from .analytics import iso
 from .config import SAFETY_FOOTER, settings
 from .db import Base, SessionLocal, engine, get_db
 from .ingest import IngestError, ReadingIn, ingest
 from .models import (StaffUser, Alert, AlertDelivery, AuditLog, Checkin, Device, Emergency, Manhole, MethaneEvent, Reading,
-                     Score, Task, Worker, utcnow)
+                     Score, SiteVisit, Task, Worker, utcnow)
 from .notify import send_sms
 from .seed import seed
 
@@ -40,6 +40,7 @@ async def offline_watch():
         await asyncio.sleep(30)
         with SessionLocal() as db:
             rules.check_offline(db)
+            visits.check_overdue(db)
 
 
 def _add_missing_columns():
@@ -389,8 +390,12 @@ def ack_alert(alert_id: str, body: AckIn, db: Session = Depends(get_db), user: P
     a = db.get(Alert, parse_alert_id(alert_id))
     if not a:
         raise HTTPException(404, "unknown alert")
-    if user.role == "worker" and a.manhole_id not in assigned_manholes(db, user.id):
-        raise HTTPException(403, "you can only acknowledge alerts for your assigned manholes")
+    if user.role == "worker":
+        mine = assigned_manholes(db, user.id) | {v.manhole_id for v in [_open_visit(db, user.id)] if v}
+        if a.manhole_id not in mine:
+            raise HTTPException(403, "you can only acknowledge alerts for your assigned manholes")
+        if a.type == "worker_overdue":
+            raise HTTPException(403, "a supervisor must acknowledge this alert")
     if a.status == "open":
         a.status, a.acknowledged_by, a.acknowledged_at = "acknowledged", user.id, utcnow()
     audit(db, user.id, "alert_ack", alert_id, role=user.role)
@@ -556,33 +561,121 @@ def done_task(task_id: str, db: Session = Depends(get_db), user: Principal = Dep
 
 
 class CheckinIn(BaseModel):
-    worker_id: str
+    worker_id: str | None = None            # staff only; a worker's own id comes from the token
     manhole_id: str
     task_id: str | None = None
-    ts: datetime | None = None
+    ts: datetime | None = None              # real scan time (kept for scans queued offline)
     lat: float | None = None
     lon: float | None = None
+    expected_out_at: datetime | None = None  # default: check-in + 45 min
+    source: Literal["qr", "manual"] = "qr"
+    created_offline: bool = False
+
+
+def visit_out(db: Session, v: SiteVisit, with_manhole: bool = True) -> dict:
+    w = db.get(Worker, v.worker_id)
+    end = v.checkout_at or utcnow()
+    d = {"visit_id": v.id, "worker_id": v.worker_id, "worker_name": w.name if w else None,
+         "worker_phone": w.phone if w else None, "manhole_id": v.manhole_id, "task_id": v.task_id,
+         "checkin_at": iso(v.checkin_at), "checkin_lat": v.checkin_lat, "checkin_lon": v.checkin_lon,
+         "expected_out_at": iso(v.expected_out_at), "checkout_at": iso(v.checkout_at), "status": v.status,
+         "minutes_on_site": max(0, int((end - v.checkin_at).total_seconds() // 60)),
+         "source": v.source, "created_offline": v.created_offline}
+    if with_manhole and (mh := db.get(Manhole, v.manhole_id)):
+        m = manhole_out(db, mh, for_worker=True)
+        d["manhole"] = {"name": m["name"], "status": m["status"], "lat": m["lat"], "lon": m["lon"],
+                        "open_alerts": m["open_alerts"], "latest": m["latest"]}
+    return d
+
+
+def _open_visit(db: Session, worker_id: str) -> SiteVisit | None:
+    return db.scalar(select(SiteVisit).where(SiteVisit.worker_id == worker_id, SiteVisit.status.in_(visits.OPEN))
+                     .order_by(SiteVisit.checkin_at.desc()).limit(1))
+
+
+def _checkout(db: Session, v: SiteVisit, at: datetime | None) -> None:
+    v.checkout_at = max(at or utcnow(), v.checkin_at)
+    v.status = "out"
+    visits.close_overdue_alert(db, v)
 
 
 @api.post("/checkins")
 def checkin(body: CheckinIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
     get_mh(db, body.manhole_id)
-    if not user.is_staff:
-        body.worker_id = user.id
-    c = Checkin(worker_id=body.worker_id, manhole_id=body.manhole_id, task_id=body.task_id,
-                ts=to_naive_utc(body.ts) or utcnow(), lat=body.lat, lon=body.lon)
-    db.add(c)
-    if body.task_id and (t := db.get(Task, body.task_id)) and t.status in ("assigned", "accepted"):
-        t.status = "checked_in"
-    audit(db, user.id, "checkin", body.manhole_id, task_id=body.task_id)
+    worker_id = body.worker_id if user.is_staff else user.id
+    if not worker_id or not db.get(Worker, worker_id):
+        raise HTTPException(404, "unknown worker")
+    at = min(to_naive_utc(body.ts) or utcnow(), utcnow())
+    v = _open_visit(db, worker_id)
+    if v and v.manhole_id == body.manhole_id:
+        pass  # same manhole scanned again (or an offline retry): keep the open visit
+    else:
+        if v:  # still checked in somewhere else: close that visit first
+            _checkout(db, v, at)
+        exp = to_naive_utc(body.expected_out_at) or at + timedelta(minutes=45)
+        exp = min(max(exp, at + timedelta(minutes=5)), at + timedelta(hours=8))
+        v = SiteVisit(worker_id=worker_id, manhole_id=body.manhole_id, task_id=body.task_id, checkin_at=at,
+                      checkin_lat=body.lat, checkin_lon=body.lon, expected_out_at=exp,
+                      status="on_site",
+                      source=body.source, created_offline=body.created_offline)
+        db.add(v)
+        if body.task_id and (t := db.get(Task, body.task_id)) and t.status in ("assigned", "accepted"):
+            t.status = "checked_in"
+        audit(db, user.id, "checkin", body.manhole_id, worker_id=worker_id, task_id=body.task_id,
+              source=body.source, offline=body.created_offline)
     db.commit()
+    if v.status == "on_site" and v.expected_out_at < utcnow():  # an old offline scan already past its time
+        visits.check_overdue(db)
+        db.refresh(v)
     open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == body.manhole_id, Alert.status != "closed")).all()
-    return {"ok": True, "open_alerts": [alert_out(a) for a in open_alerts],
+    return {"ok": True, **visit_out(db, v), "open_alerts": [alert_out(a) for a in open_alerts],
             "note": "Arrival recorded. This is not permission to enter.", "safety": SAFETY_FOOTER}
 
 
+class CheckoutIn(BaseModel):
+    ts: datetime | None = None
+
+
+@api.post("/checkins/{visit_id}/checkout")
+def checkout(visit_id: int, body: CheckoutIn = Body(default_factory=CheckoutIn), db: Session = Depends(get_db),
+             user: Principal = Depends(current)):
+    v = db.get(SiteVisit, visit_id)
+    if not v or (not user.is_staff and v.worker_id != user.id):
+        raise HTTPException(404, "unknown visit")
+    if v.status != "out":
+        _checkout(db, v, min(to_naive_utc(body.ts) or utcnow(), utcnow()))
+        audit(db, user.id, "checkout", v.manhole_id, worker_id=v.worker_id, visit_id=v.id)
+        db.commit()
+    return {"ok": True, **visit_out(db, v)}
+
+
+@api.get("/site-visits/mine")
+def my_visit(db: Session = Depends(get_db), user: Principal = Depends(current)):
+    v = _open_visit(db, user.id)
+    if not v:
+        return {"visit": None}
+    open_alerts = db.scalars(select(Alert).where(Alert.manhole_id == v.manhole_id, Alert.status != "closed")).all()
+    return {"visit": visit_out(db, v), "open_alerts": [alert_out(a) for a in open_alerts]}
+
+
+@api.get("/site-visits")
+def list_visits(status: str = "all", since: datetime | None = None, manhole_id: str | None = None,
+                limit: int = 200, db: Session = Depends(get_db), user: Principal = Depends(staff)):
+    """status: on_site | overdue | out | open (on_site + overdue) | all"""
+    q = select(SiteVisit).order_by(SiteVisit.checkin_at.desc()).limit(min(max(limit, 1), 1000))
+    if status == "open":
+        q = q.where(SiteVisit.status.in_(visits.OPEN))
+    elif status != "all":
+        q = q.where(SiteVisit.status == status)
+    if since:
+        q = q.where(SiteVisit.checkin_at >= to_naive_utc(since))
+    if manhole_id:
+        q = q.where(SiteVisit.manhole_id == manhole_id)
+    return [visit_out(db, v) for v in db.scalars(q).all()]
+
+
 class EmergencyIn(BaseModel):
-    worker_id: str
+    worker_id: str | None = None
     manhole_id: str | None = None
     ts: datetime | None = None
     lat: float | None = None
@@ -591,23 +684,32 @@ class EmergencyIn(BaseModel):
 
 @api.post("/emergency")
 def emergency(body: EmergencyIn, db: Session = Depends(get_db), user: Principal = Depends(current)):
-    if not user.is_staff:
-        body.worker_id = user.id
-    w = db.get(Worker, body.worker_id)
+    worker_id = body.worker_id if user.is_staff else user.id
+    w = db.get(Worker, worker_id) if worker_id else None
     if not w:
         raise HTTPException(404, "unknown worker")
-    e = Emergency(worker_id=w.id, manhole_id=body.manhole_id, ts=to_naive_utc(body.ts) or utcnow(),
-                  lat=body.lat, lon=body.lon)
+    v = _open_visit(db, w.id)
+    mh_id = body.manhole_id or (v.manhole_id if v else None)
+    lat, lon = body.lat, body.lon
+    if lat is None and v and v.checkin_lat is not None:
+        lat, lon = v.checkin_lat, v.checkin_lon
+    if lat is None and mh_id and (mh := db.get(Manhole, mh_id)) and mh.lat is not None:
+        lat, lon = mh.lat, mh.lon
+    e = Emergency(worker_id=w.id, manhole_id=mh_id, ts=to_naive_utc(body.ts) or utcnow(), lat=lat, lon=lon)
     db.add(e)
-    where = body.manhole_id or (f"{body.lat},{body.lon}" if body.lat is not None else "unknown location")
-    d = send_sms(db, w.supervisor_phone, f"SafeSewer EMERGENCY: {w.name} needs help at {where}. Call now.")
-    audit(db, w.id, "emergency", body.manhole_id or "", lat=body.lat, lon=body.lon)
+    where = mh_id or (f"{lat:.5f},{lon:.5f}" if lat is not None else "UNKNOWN PLACE")
+    body_txt = f"\U0001F6A8 SAFESEWER SOS: {w.name.upper()} ({w.id}, {w.phone}) NEEDS HELP AT {where}. CALL NOW."
+    phones = {w.supervisor_phone, settings.supervisor_phone} - {None, ""}
+    statuses = [send_sms(db, p, body_txt).status for p in phones]
+    audit(db, w.id, "emergency", mh_id or "", lat=lat, lon=lon)
     db.commit()
-    return {"ok": True, "emergency_id": e.id, "sms_status": d.status}
+    return {"ok": True, "emergency_id": e.id, "manhole_id": mh_id, "lat": lat, "lon": lon,
+            "sms_status": statuses[0] if statuses else "none"}
 
 
-def emergency_out(e: Emergency) -> dict:
-    return {"id": e.id, "worker_id": e.worker_id, "manhole_id": e.manhole_id, "ts": iso(e.ts), "lat": e.lat,
+def emergency_out(e: Emergency, w: Worker | None = None) -> dict:
+    return {"id": e.id, "worker_id": e.worker_id, "worker_name": w.name if w else None,
+            "worker_phone": w.phone if w else None, "manhole_id": e.manhole_id, "ts": iso(e.ts), "lat": e.lat,
             "lon": e.lon, "status": e.status}
 
 
@@ -616,7 +718,7 @@ def list_emergencies(status: str | None = None, db: Session = Depends(get_db), u
     q = select(Emergency).order_by(Emergency.id.desc()).limit(50)
     if status:
         q = q.where(Emergency.status == status)
-    return [emergency_out(e) for e in db.scalars(q).all()]
+    return [emergency_out(e, db.get(Worker, e.worker_id)) for e in db.scalars(q).all()]
 
 
 class ResolveIn(BaseModel):
@@ -633,7 +735,7 @@ def resolve_emergency(emergency_id: int, body: ResolveIn = Body(default_factory=
     e.status = "resolved"
     audit(db, user.id, "emergency_resolved", str(e.id), note=body.note)
     db.commit()
-    return emergency_out(e)
+    return emergency_out(e, db.get(Worker, e.worker_id))
 
 
 # ---------- network, methane, compare, suggestions ----------

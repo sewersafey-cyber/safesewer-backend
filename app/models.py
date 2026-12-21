@@ -181,3 +181,22 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(40))
     target: Mapped[str] = mapped_column(String(60), default="")
     detail: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SiteVisit(Base):
+    """One cleaner visit to one manhole: QR check-in -> check-out (or overdue). Replaces worker_checkins."""
+    __tablename__ = "site_visits"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    worker_id: Mapped[str] = mapped_column(ForeignKey("workers.id"), index=True)
+    manhole_id: Mapped[str] = mapped_column(ForeignKey("manholes.id"), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    checkin_at: Mapped[datetime] = mapped_column(DateTime)
+    checkin_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    checkin_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    expected_out_at: Mapped[datetime] = mapped_column(DateTime)
+    checkout_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(10), default="on_site", index=True)  # on_site / out / overdue
+    source: Mapped[str] = mapped_column(String(10), default="qr")  # qr / manual
+    created_offline: Mapped[bool] = mapped_column(Boolean, default=False)
+    overdue_alert_pk: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
