@@ -74,7 +74,7 @@ def test_sms_to_cleaner_on_site_and_sos_uses_visit():
         r = c.post("/api/v1/checkins", headers=W, json={"manhole_id": "MH-PN-002", "lat": 18.6, "lon": 73.9}).json()
         assert c.post("/api/v1/readings", json=r2(90002, 1, 20.0), headers=K2).status_code == 200
         bodies = [d["body"] for d in c.get("/api/v1/deliveries").json()]
-        assert any(b.startswith("\u26a0 SAFESEWER DANGER - MH-PN-002: WATER RISING. IF INSIDE, GET OUT NOW. DO NOT GO DOWN") for b in bodies)
+        assert any(b.startswith("\u26a0 SAFESEWER DANGER - MH-PN-002: WATER RISING. IF INSIDE, COME OUT NOW. DO NOT GO DOWN") for b in bodies)
         assert c.post("/api/v1/readings", json=r2(90003, 2, 140.0), headers=K2).status_code == 200
         bodies = [d["body"] for d in c.get("/api/v1/deliveries").json()]
         assert "SAFESEWER - MH-PN-002: READINGS BACK TO NORMAL. ASK YOUR SUPERVISOR BEFORE GOING DOWN." in bodies
